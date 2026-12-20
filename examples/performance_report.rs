@@ -1,4 +1,4 @@
-//! Comprehensive performance benchmark that writes results to PERFORMANCE.md
+//! Comprehensive performance benchmark that writes results to $CARGO_TARGET_DIR/performance_report.md (default target/)
 //!
 //! Tests all algorithm variants across multiple:
 //! - Dimensionalities (2D, 5D, 10D, 20D)
@@ -11,10 +11,13 @@
 //! Or via the shell wrapper:
 //!   ./run_performance_report.sh
 
-use direct_nlopt::{DirectBuilder, types::DirectAlgorithm};
+use direct_nlopt::{DirectBuilder, types::{DirectAlgorithm, Engine}};
 use std::fmt::Write as FmtWrite;
 use std::fs;
+use std::path::PathBuf;
 use std::time::Instant;
+
+type Objective = fn(&[f64]) -> f64;
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Objective Functions
@@ -55,7 +58,7 @@ fn styblinski_tang(x: &[f64]) -> f64 {
         .sum::<f64>()
 }
 
-/// Expensive Rosenbrock with artificial computation cost (~1ms per eval)
+/// Rosenbrock plus 10,000 sin/cos iterations per coordinate per evaluation.
 fn expensive_rosenbrock(x: &[f64]) -> f64 {
     let mut extra = 0.0f64;
     for _ in 0..10_000 {
@@ -71,29 +74,34 @@ fn expensive_rosenbrock(x: &[f64]) -> f64 {
 // ──────────────────────────────────────────────────────────────────────────────
 
 struct BenchResult {
-    algo_name: String,
-    func_name: String,
-    dims: usize,
-    parallel: bool,
     fun: f64,
+    x: Vec<f64>,
     nfev: usize,
     time_us: u128,
     success: bool,
 }
 
+/// Serial and parallel runs are identical when they agree in success, nfev, fun and x (bitwise).
+fn identical(a: &BenchResult, b: &BenchResult) -> bool {
+    a.success
+        && b.success
+        && a.nfev == b.nfev
+        && a.fun.to_bits() == b.fun.to_bits()
+        && a.x.len() == b.x.len()
+        && a.x.iter().zip(&b.x).all(|(p, q)| p.to_bits() == q.to_bits())
+}
+
 fn run_single(
-    func: fn(&[f64]) -> f64,
-    func_name: &str,
+    func: Objective,
     bounds: &[(f64, f64)],
     algo: DirectAlgorithm,
-    algo_name: &str,
     max_feval: usize,
     parallel: bool,
     repeats: usize,
 ) -> BenchResult {
-    let dims = bounds.len();
     let mut times = Vec::with_capacity(repeats);
     let mut last_fun = f64::NAN;
+    let mut last_x = Vec::new();
     let mut last_nfev = 0;
     let mut success = true;
 
@@ -103,11 +111,13 @@ fn run_single(
             .algorithm(algo)
             .max_feval(max_feval)
             .parallel(parallel)
+            .engine(Engine::default())
             .minimize()
         {
             Ok(result) => {
                 times.push(start.elapsed().as_micros());
                 last_fun = result.fun;
+                last_x = result.x;
                 last_nfev = result.nfev;
             }
             Err(_) => {
@@ -121,11 +131,8 @@ fn run_single(
     let median = times[times.len() / 2];
 
     BenchResult {
-        algo_name: algo_name.to_string(),
-        func_name: func_name.to_string(),
-        dims,
-        parallel,
         fun: last_fun,
+        x: last_x,
         nfev: last_nfev,
         time_us: median,
         success,
@@ -158,6 +165,7 @@ fn main() {
     writeln!(md).unwrap();
     writeln!(md, "Generated: {now}").unwrap();
     writeln!(md, "CPU threads: {num_cpus}").unwrap();
+    writeln!(md, "Engine: {:?} (used by every run below)", Engine::default()).unwrap();
     writeln!(md).unwrap();
 
     // ── Section 1: Algorithm Variants on Standard Functions ──────────────
@@ -175,12 +183,12 @@ fn main() {
         (DirectAlgorithm::GablonskyLocallyBiased, "GablonskyLB"),
     ];
 
-    let funcs: Vec<(fn(&[f64]) -> f64, &str, Vec<(f64, f64)>)> = vec![
-        (sphere, "Sphere", vec![(-5.0, 5.0)]),
-        (rosenbrock, "Rosenbrock", vec![(-5.0, 10.0)]),
-        (rastrigin, "Rastrigin", vec![(-5.12, 5.12)]),
-        (ackley, "Ackley", vec![(-5.0, 5.0)]),
-        (styblinski_tang, "Styblinski-Tang", vec![(-5.0, 5.0)]),
+    let funcs: Vec<(Objective, &str, (f64, f64))> = vec![
+        (sphere, "Sphere", (-5.0, 5.0)),
+        (rosenbrock, "Rosenbrock", (-5.0, 10.0)),
+        (rastrigin, "Rastrigin", (-5.12, 5.12)),
+        (ackley, "Ackley", (-5.0, 5.0)),
+        (styblinski_tang, "Styblinski-Tang", (-5.0, 5.0)),
     ];
 
     let dims_list = [2usize, 5, 10];
@@ -195,20 +203,20 @@ fn main() {
     for (algo, algo_name) in &algos {
         for (func, func_name, base_bounds) in &funcs {
             for (di, &dims) in dims_list.iter().enumerate() {
-                let bounds: Vec<(f64, f64)> = vec![base_bounds[0]; dims];
+                let bounds: Vec<(f64, f64)> = vec![*base_bounds; dims];
                 let max_feval = max_fevals[di];
 
                 done += 1;
                 eprint!("\r  [{done}/{total_configs}] {algo_name} / {func_name} / {dims}D ...        ");
 
-                let r = run_single(*func, func_name, &bounds, *algo, algo_name, max_feval, false, 3);
+                let r = run_single(*func, &bounds, *algo, max_feval, false, 3);
 
                 writeln!(
                     md,
                     "| {} | {} | {} | {} | {} | {} | {:.4e} |",
-                    r.algo_name,
-                    r.func_name,
-                    r.dims,
+                    algo_name,
+                    func_name,
+                    dims,
                     max_feval,
                     format_time(r.time_us),
                     r.nfev,
@@ -237,7 +245,7 @@ fn main() {
     for (&dims, &maxf) in scale_dims.iter().zip(scale_fevals.iter()) {
         eprint!("\r  Scaling: {dims}D ...        ");
         let bounds: Vec<(f64, f64)> = vec![(-5.0, 5.0); dims];
-        let r = run_single(sphere, "Sphere", &bounds, DirectAlgorithm::GablonskyLocallyBiased, "GablonskyLB", maxf, false, 3);
+        let r = run_single(sphere, &bounds, DirectAlgorithm::GablonskyLocallyBiased, maxf, false, 3);
         writeln!(
             md,
             "| {} | {} | {} | {} | {:.4e} |",
@@ -256,24 +264,24 @@ fn main() {
 
     writeln!(md, "## 3. Serial vs Parallel (Gablonsky Backend)").unwrap();
     writeln!(md).unwrap();
-    writeln!(md, "Comparison using **expensive** Rosenbrock (10,000 sin/cos iterations per eval).").unwrap();
+    writeln!(md, "Comparison using **expensive** Rosenbrock (10,000 sin/cos iterations per coordinate per eval).").unwrap();
     writeln!(md, "CPU threads: {num_cpus}").unwrap();
     writeln!(md).unwrap();
 
     let par_dims = [2, 5, 8, 10];
     let par_fevals = [200, 500, 500, 500];
 
-    writeln!(md, "| Dims | MaxFEval | Serial | Parallel | Speedup | f(serial) | f(parallel) |").unwrap();
-    writeln!(md, "|---:|---:|---:|---:|---:|---:|---:|").unwrap();
+    writeln!(md, "| Dims | MaxFEval | Serial | Parallel | Speedup | f(serial) | Identical |").unwrap();
+    writeln!(md, "|---:|---:|---:|---:|---:|---:|:---:|").unwrap();
 
     for (&dims, &maxf) in par_dims.iter().zip(par_fevals.iter()) {
         eprint!("\r  Parallel: {dims}D ...        ");
         let bounds: Vec<(f64, f64)> = vec![(-5.0, 10.0); dims];
 
-        let serial = run_single(expensive_rosenbrock, "ExpRosenbrock", &bounds,
-            DirectAlgorithm::GablonskyLocallyBiased, "GablonskyLB", maxf, false, 1);
-        let parallel = run_single(expensive_rosenbrock, "ExpRosenbrock", &bounds,
-            DirectAlgorithm::GablonskyLocallyBiased, "GablonskyLB", maxf, true, 1);
+        let serial = run_single(expensive_rosenbrock, &bounds,
+            DirectAlgorithm::GablonskyLocallyBiased, maxf, false, 1);
+        let parallel = run_single(expensive_rosenbrock, &bounds,
+            DirectAlgorithm::GablonskyLocallyBiased, maxf, true, 1);
 
         let speedup = if parallel.time_us > 0 {
             serial.time_us as f64 / parallel.time_us as f64
@@ -283,14 +291,14 @@ fn main() {
 
         writeln!(
             md,
-            "| {} | {} | {} | {} | {:.2}x | {:.4e} | {:.4e} |",
+            "| {} | {} | {} | {} | {:.2}x | {:.4e} | {} |",
             dims,
             maxf,
             format_time(serial.time_us),
             format_time(parallel.time_us),
             speedup,
             serial.fun,
-            parallel.fun
+            if identical(&serial, &parallel) { "yes" } else { "NO" }
         )
         .unwrap();
     }
@@ -301,7 +309,7 @@ fn main() {
 
     writeln!(md, "## 3b. Serial vs Parallel (CDirect Backend)").unwrap();
     writeln!(md).unwrap();
-    writeln!(md, "Comparison using **expensive** Rosenbrock (10,000 sin/cos iterations per eval).").unwrap();
+    writeln!(md, "Comparison using **expensive** Rosenbrock (10,000 sin/cos iterations per coordinate per eval).").unwrap();
     writeln!(md, "CPU threads: {num_cpus}").unwrap();
     writeln!(md).unwrap();
 
@@ -311,18 +319,18 @@ fn main() {
         (DirectAlgorithm::Randomized, "Randomized"),
     ];
 
-    writeln!(md, "| Algorithm | Dims | MaxFEval | Serial | Parallel | Speedup | f(serial) | f(parallel) |").unwrap();
-    writeln!(md, "|---|---:|---:|---:|---:|---:|---:|---:|").unwrap();
+    writeln!(md, "| Algorithm | Dims | MaxFEval | Serial | Parallel | Speedup | f(serial) | Identical |").unwrap();
+    writeln!(md, "|---|---:|---:|---:|---:|---:|---:|:---:|").unwrap();
 
     for (algo, algo_name) in &cdirect_par_algos {
         for (&dims, &maxf) in par_dims.iter().zip(par_fevals.iter()) {
             eprint!("\r  CDirect Parallel: {algo_name} / {dims}D ...        ");
             let bounds: Vec<(f64, f64)> = vec![(-5.0, 10.0); dims];
 
-            let serial = run_single(expensive_rosenbrock, "ExpRosenbrock", &bounds,
-                *algo, algo_name, maxf, false, 1);
-            let parallel = run_single(expensive_rosenbrock, "ExpRosenbrock", &bounds,
-                *algo, algo_name, maxf, true, 1);
+            let serial = run_single(expensive_rosenbrock, &bounds,
+                *algo, maxf, false, 1);
+            let parallel = run_single(expensive_rosenbrock, &bounds,
+                *algo, maxf, true, 1);
 
             let speedup = if parallel.time_us > 0 {
                 serial.time_us as f64 / parallel.time_us as f64
@@ -332,7 +340,7 @@ fn main() {
 
             writeln!(
                 md,
-                "| {} | {} | {} | {} | {} | {:.2}x | {:.4e} | {:.4e} |",
+                "| {} | {} | {} | {} | {} | {:.2}x | {:.4e} | {} |",
                 algo_name,
                 dims,
                 maxf,
@@ -340,7 +348,7 @@ fn main() {
                 format_time(parallel.time_us),
                 speedup,
                 serial.fun,
-                parallel.fun
+                if identical(&serial, &parallel) { "yes" } else { "NO" }
             )
             .unwrap();
         }
@@ -370,7 +378,7 @@ fn main() {
             let maxf = dims * 1000;
             eprint!("\r  Cheap: {name} / {dims}D ...        ");
             let bounds: Vec<(f64, f64)> = vec![(-5.0, 5.0); dims];
-            let r = run_single(sphere, "Sphere", &bounds, *algo, name, maxf, false, 5);
+            let r = run_single(sphere, &bounds, *algo, maxf, false, 5);
             writeln!(
                 md,
                 "| {} | {} | {} | {} |",
@@ -391,11 +399,11 @@ fn main() {
     writeln!(md).unwrap();
     writeln!(md, "### Key Findings").unwrap();
     writeln!(md).unwrap();
-    writeln!(md, "- **Serial mode** produces bit-identical results to NLOPT C code").unwrap();
-    writeln!(md, "- **Parallel speedup** scales with dimensionality and objective cost for both backends").unwrap();
-    writeln!(md, "- **CDirect parallel** uses collect→parallel-eval→apply across all potentially-optimal rectangles").unwrap();
-    writeln!(md, "- **Gablonsky parallel** uses per-rectangle and batch-across-rectangle parallel evaluation").unwrap();
-    writeln!(md, "- **CDirect backend** (BTreeMap) and **Gablonsky backend** (SoA + linked lists) show comparable performance").unwrap();
+    writeln!(md, "- **Parallel results equal serial results** (\"Identical\" columns, Sections 3 and 3b)").unwrap();
+    writeln!(md, "- **Bit-identity with the NLOPT C reference** is not checked by this report; see `benchmarks/compare_rust_c.sh`").unwrap();
+    writeln!(md, "- **Parallel speedup** depends on objective cost and dimension for both backends").unwrap();
+    writeln!(md, "- **CDirect parallel** evaluates speculatively and replays results in serial order; discarded calls are not counted in nfev").unwrap();
+    writeln!(md, "- **Gablonsky parallel** evaluates the points of one rectangle concurrently (`parallel`); `parallel_batch` also batches across rectangles").unwrap();
     writeln!(md, "- **Locally-biased variants** converge faster on unimodal/low-multimodal problems").unwrap();
     writeln!(md, "- **Original variants** provide better global exploration on highly multimodal problems").unwrap();
     writeln!(md).unwrap();
@@ -411,9 +419,12 @@ fn main() {
     writeln!(md).unwrap();
     writeln!(md, "*Generated by `cargo run --example performance_report --release`*").unwrap();
 
-    // Write to file
-    fs::write("PERFORMANCE.md", &md).expect("Failed to write PERFORMANCE.md");
-    println!("\nResults written to PERFORMANCE.md");
+    // Written under CARGO_TARGET_DIR (default target/) so that a committed PERFORMANCE.md is not overwritten
+    let target = std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| PathBuf::from("target"), PathBuf::from);
+    fs::create_dir_all(&target).expect("Failed to create target directory");
+    let path = target.join("performance_report.md");
+    fs::write(&path, &md).expect("Failed to write performance report");
+    println!("\nResults written to {}", path.display());
 }
 
 /// Simple timestamp without external chrono dependency

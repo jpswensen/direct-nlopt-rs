@@ -305,10 +305,11 @@ fn make_rust_storage(n: usize, maxfunc: usize, maxdeep: usize) -> RectangleStora
     r.dim = n;
     r.maxfunc = maxfunc;
     r.maxdeep = maxdeep;
-    r.centers = vec![0.0; maxfunc * n];
-    r.f_values = vec![0.0; maxfunc * 2];
-    r.lengths = vec![0i32; maxfunc * n];
-    r.point = vec![0i32; maxfunc];
+    // slot 0 is unused; slots 1..=maxfunc are usable (C's MAXFUNC)
+    r.centers = vec![0.0; (maxfunc + 1) * n];
+    r.f_values = vec![0.0; (maxfunc + 1) * 2];
+    r.lengths = vec![0i32; (maxfunc + 1) * n];
+    r.point = vec![0i32; maxfunc + 1];
     r.anchor = vec![0i32; maxdeep + 2];
     r.thirds = vec![0.0; maxdeep + 1];
     r.levels = vec![0.0; maxdeep + 1];

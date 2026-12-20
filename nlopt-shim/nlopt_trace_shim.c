@@ -99,7 +99,10 @@ int nlopt_trace_direct(
     point = (int*)calloc(MAXFUNC, sizeof(int));
     anchor = (int*)calloc(MAXDEEP + 2, sizeof(int));
     arrayi = (int*)calloc(n, sizeof(int));
-    list2 = (int*)calloc(n, sizeof(int));
+    /* list2 is dimensioned (n, 2) in the Fortran original (DIRect.c: MY_ALLOC(list2, n * 2));
+       dirdivide_/dirinsertlist_2__ address both columns. Allocating only n ints made them write
+       past the end of the buffer (heap corruption: flaky trace mismatches / SIGABRT for n >= 3). */
+    list2 = (int*)calloc((size_t)n * 2, sizeof(int));
     s = (int*)calloc(MAXDIV * 2, sizeof(int));
 
     /* Copy bounds to 1-based arrays (matching DIRect.c convention) */

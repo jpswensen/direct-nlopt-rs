@@ -1,157 +1,118 @@
-/* Auto-generated C header for direct-nlopt-rs. Do not edit manually. */
+/* C header for direct-nlopt-rs (src/ffi.rs). Maintained by hand: keep in sync with src/ffi.rs.
+ *
+ * `direct_nlopt_optimize()` is a drop-in for NLopt's `direct_optimize()` (direct.h): same
+ * arguments, same return codes, same `x` / `minf` results, same objective-call sequence. It
+ * runs the Gablonsky translation (NLopt's GN_ORIG_DIRECT / GN_ORIG_DIRECT_L) serially, with the
+ * library's default (Fast) engine, whose results are bit-identical to the C code's. The SGJ
+ * `cdirect` variants and parallel evaluation are only available from Rust.
+ *
+ * Link against the static library (`target/release/libdirect_nlopt.a`, plus -lm -lpthread
+ * -ldl) or the dynamic one (`-L target/release -ldirect_nlopt`); `cargo build --release`
+ * builds both. See tests/test_c_ffi.c for a complete program.
+ *
+ * Every name is prefixed (`direct_nlopt_*`, `DIRECT_NLOPT_*`) so this header can be included
+ * next to NLopt's own `direct.h`; only the two NLopt "unknown" macros keep their NLopt names
+ * and are guarded by `#ifndef`. */
 
 #ifndef DIRECT_NLOPT_RS_H
 #define DIRECT_NLOPT_RS_H
 
-#include <stdint.h>
 #include <math.h>
 
-/**
- * Feasibility flag: point is feasible.
- */
-#define FEASIBLE 0.0
+#ifdef __cplusplus
+extern "C" {
+#endif
 
-/**
- * Feasibility flag: point was replaced by nearby feasible value.
- */
-#define REPLACED 1.0
+/* `fglobal` value meaning "the global minimum is unknown" (same as NLopt's direct.h). */
+#ifndef DIRECT_UNKNOWN_FGLOBAL
+#define DIRECT_UNKNOWN_FGLOBAL (-HUGE_VAL)
+#endif
 
-/**
- * Feasibility flag: point is infeasible (NaN/Inf returned from objective).
- */
-#define INFEASIBLE 2.0
-
-/**
- * Default MAXDIV matching NLOPT's DIRect.c line 60.
- */
-#define PotentiallyOptimal_DEFAULT_MAX_DIV 5000
-
-
-
-/**
- * Default relative tolerance for fglobal (0.0 means exact match required).
- */
+/* Default `fglobal_reltol` (same as NLopt's direct.h). */
+#ifndef DIRECT_UNKNOWN_FGLOBAL_RELTOL
 #define DIRECT_UNKNOWN_FGLOBAL_RELTOL 0.0
+#endif
 
-/**
- * C-compatible algorithm enum, matching NLOPT's `direct_algorithm`.
- */
+/* Algorithm selector, the values of NLopt's `direct_algorithm`. Passed as a plain `int`;
+ * any other value is rejected with DIRECT_NLOPT_INVALID_ARGS. */
 typedef enum direct_nlopt_algorithm {
-  /**
-   * Jones' original DIRECT (1993)
-   */
-  DIRECT_NLOPT_ALGORITHM_ORIGINAL = 0,
-  /**
-   * Gablonsky's locally-biased DIRECT-L (2001)
-   */
-  DIRECT_NLOPT_ALGORITHM_GABLONSKY = 1,
+  DIRECT_NLOPT_ALGORITHM_ORIGINAL = 0,  /* Jones' original DIRECT (1993) */
+  DIRECT_NLOPT_ALGORITHM_GABLONSKY = 1  /* Gablonsky's locally-biased DIRECT-L (2001) */
 } direct_nlopt_algorithm;
 
-/**
- * C-compatible objective function pointer, matching NLOPT's `direct_objective_func`.
+/* Return codes, the values of NLopt's `direct_return_code`.
  *
- * ```c
- * typedef double (*direct_objective_func)(int n, const double *x,
- *                                         int *undefined_flag,
- *                                         void *data);
- * ```
- */
-typedef double (*DirectObjectiveFuncC)(int n, const double *x, int *undefined_flag, void *data);
+ * `x` and `*minf` are written for every code except INVALID_BOUNDS, MAXFEVAL_TOOBIG,
+ * OUT_OF_MEMORY and INVALID_ARGS (where they are left untouched), exactly like C. */
+typedef enum direct_nlopt_return_code {
+  DIRECT_NLOPT_INVALID_BOUNDS = -1,       /* some ub[i] <= lb[i]; finiteness is not checked, as in C */
+  DIRECT_NLOPT_MAXFEVAL_TOOBIG = -2,      /* max_feval / max_iter overflow C's int capacities */
+  DIRECT_NLOPT_INIT_FAILED = -3,
+  DIRECT_NLOPT_SAMPLEPOINTS_FAILED = -4,  /* rectangle storage exhausted; x = C's scratch buffer: the
+                                             last point passed to f, in normalised [0,1]^n
+                                             coordinates (not scaled to the bounds) */
+  DIRECT_NLOPT_SAMPLE_FAILED = -5,        /* also: internal error (a panic was caught) */
+  DIRECT_NLOPT_CAPACITY_EXCEEDED = -6,    /* depth arrays / MAXDIV exhausted (no name in NLopt); after
+                                             a MAXDIV overflow x is the scratch buffer, as for -4 */
+  DIRECT_NLOPT_OUT_OF_MEMORY = -100,
+  DIRECT_NLOPT_INVALID_ARGS = -101,       /* NULL pointer, dimension < 1, unknown algorithm */
+  DIRECT_NLOPT_FORCED_STOP = -102,
+  DIRECT_NLOPT_MAXFEVAL_EXCEEDED = 1,
+  DIRECT_NLOPT_MAXITER_EXCEEDED = 2,
+  DIRECT_NLOPT_GLOBAL_FOUND = 3,
+  DIRECT_NLOPT_VOLTOL = 4,
+  DIRECT_NLOPT_SIGMATOL = 5,
+  DIRECT_NLOPT_MAXTIME_EXCEEDED = 6
+} direct_nlopt_return_code;
 
-/**
- * C-compatible result struct for `direct_nlopt_optimize_full`.
- */
+/* Objective function, NLopt's `direct_objective_func`. Set `*undefined_flag` to a nonzero
+ * value (or return NaN / +-Inf) to mark the point infeasible. */
+typedef double (*direct_nlopt_objective_func)(int n, const double *x, int *undefined_flag,
+                                              void *data);
+
+/* Result of direct_nlopt_optimize_full(). */
 typedef struct direct_nlopt_result {
-  /**
-   * Return code (matches NLOPT's `direct_return_code` integer values)
-   */
-  int return_code;
-  /**
-   * Number of function evaluations performed
-   */
-  int nfev;
-  /**
-   * Number of iterations performed
-   */
-  int nit;
+  int return_code;  /* a direct_nlopt_return_code */
+  int nfev;         /* C's `numfunc`, saturated to INT_MAX */
+  int nit;          /* iterations performed, saturated to INT_MAX */
 } direct_nlopt_result;
 
-/**
- * Perform global minimization using the Rust DIRECT algorithm implementation.
- *
- * This function has a C-compatible signature matching NLOPT's `direct_optimize()`,
- * enabling drop-in replacement from C/C++ code.
- *
- * # Safety
- *
- * - `f` must be a valid function pointer.
- * - `lower_bounds` and `upper_bounds` must point to arrays of length `dimension`.
- * - `x` must point to a writable array of length `dimension`.
- * - `minf` must point to a writable `double`.
- * - `force_stop` may be NULL; if non-NULL, must point to a valid `int`.
- * - `f_data` is passed through to `f` and must remain valid for the call duration.
- *
- * # Returns
- *
- * A `direct_return_code` integer matching NLOPT's convention:
- * - Positive values indicate successful termination
- * - Negative values indicate errors
- */
-int direct_nlopt_optimize(DirectObjectiveFuncC f,
-                          void *f_data,
-                          int dimension,
-                          const double *lower_bounds,
-                          const double *upper_bounds,
-                          double *x,
-                          double *minf,
-                          int max_feval,
-                          int max_iter,
-                          double _start,
-                          double _maxtime,
-                          double magic_eps,
-                          double magic_eps_abs,
-                          double volume_reltol,
-                          double sigma_reltol,
-                          const int *force_stop,
-                          double fglobal,
-                          double fglobal_reltol,
-                          void *_logfile,
-                          enum direct_nlopt_algorithm algorithm);
+/* Seconds on the clock used for `start` / `maxtime` (origin: first call in the process).
+ * Pass `start = direct_nlopt_seconds()` taken immediately before the optimisation call;
+ * NLopt's nlopt_seconds() has a different origin and must not be mixed in. */
+double direct_nlopt_seconds(void);
 
-/**
- * Extended optimization function that also returns nfev and nit.
+/* Global minimisation, NLopt's `direct_optimize()`.
  *
- * Same as `direct_nlopt_optimize` but returns a `DirectResultC` struct
- * with additional statistics.
- *
- * # Safety
- *
- * Same safety requirements as `direct_nlopt_optimize`.
+ *  - `max_feval <= 0`: C's default budget (100000 evaluations; the limit is checked once per
+ *    iteration, so the count can end above it). `max_iter <= 0`: C's default iteration cap
+ *    (MAXFUNC / 5).
+ *  - `maxtime > 0`: stop (MAXTIME_EXCEEDED) once direct_nlopt_seconds() - start >= maxtime.
+ *  - `force_stop` may be NULL. Otherwise it is polled before and after every objective call;
+ *    set it (e.g. from the objective) to stop with FORCED_STOP.
+ *  - `logfile` is accepted for signature compatibility and ignored.
+ *  - Returns a direct_nlopt_return_code; never aborts the process (an internal panic is
+ *    reported as DIRECT_NLOPT_SAMPLE_FAILED).
  */
-struct direct_nlopt_result direct_nlopt_optimize_full(DirectObjectiveFuncC f,
-                                                      void *f_data,
-                                                      int dimension,
-                                                      const double *lower_bounds,
-                                                      const double *upper_bounds,
-                                                      double *x,
-                                                      double *minf,
-                                                      int max_feval,
-                                                      int max_iter,
-                                                      double magic_eps,
-                                                      double magic_eps_abs,
-                                                      double volume_reltol,
-                                                      double sigma_reltol,
-                                                      const int *force_stop,
-                                                      double fglobal,
-                                                      double fglobal_reltol,
-                                                      enum direct_nlopt_algorithm algorithm);
+int direct_nlopt_optimize(direct_nlopt_objective_func f, void *f_data, int dimension,
+                          const double *lower_bounds, const double *upper_bounds, double *x,
+                          double *minf, int max_feval, int max_iter, double start,
+                          double maxtime, double magic_eps, double magic_eps_abs,
+                          double volume_reltol, double sigma_reltol, int *force_stop,
+                          double fglobal, double fglobal_reltol, void *logfile, int algorithm);
 
-/**
- * Get the version string of the direct-nlopt-rs library.
- *
- * Returns a pointer to a null-terminated static string.
- * The caller must NOT free the returned pointer.
- */
+/* As direct_nlopt_optimize() (without `logfile`) but also returns nfev and nit. */
+direct_nlopt_result direct_nlopt_optimize_full(
+    direct_nlopt_objective_func f, void *f_data, int dimension, const double *lower_bounds,
+    const double *upper_bounds, double *x, double *minf, int max_feval, int max_iter,
+    double start, double maxtime, double magic_eps, double magic_eps_abs, double volume_reltol,
+    double sigma_reltol, int *force_stop, double fglobal, double fglobal_reltol, int algorithm);
+
+/* Version string of the library (static, NUL-terminated; do not free). */
 const char *direct_nlopt_version(void);
 
-#endif  /* DIRECT_NLOPT_RS_H */
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* DIRECT_NLOPT_RS_H */

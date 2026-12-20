@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "f64::mul_add", reason = "FMA changes rounding; breaks bit-identity with the C reference — see analysis/PLAN.md" },
+    { path = "f32::mul_add", reason = "FMA changes rounding; breaks bit-identity with the C reference — see analysis/PLAN.md" },
+]

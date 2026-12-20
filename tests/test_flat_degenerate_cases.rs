@@ -228,13 +228,13 @@ fn assert_exact_match(
 ) {
     for (i, (&cx, &rx)) in c_result.x.iter().zip(rust_result.x.iter()).enumerate() {
         assert_eq!(
-            cx, rx,
+            cx.to_bits(), rx.to_bits(),
             "{} x[{}] mismatch: C={:.15e}, Rust={:.15e}",
             name, i, cx, rx
         );
     }
     assert_eq!(
-        c_result.minf, rust_result.fun,
+        c_result.minf.to_bits(), rust_result.fun.to_bits(),
         "{} minf mismatch: C={:.15e}, Rust={:.15e}",
         name, c_result.minf, rust_result.fun
     );

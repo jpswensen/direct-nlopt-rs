@@ -1,8 +1,9 @@
 //! Tracing infrastructure for step-by-step algorithm comparison.
 //!
-//! When the `trace` feature is enabled, key algorithm events are written to a
-//! `TraceWriter`. This allows line-by-line comparison of Rust output with NLOPT C
-//! output produced by a matching tracing shim.
+//! When the `trace` feature is enabled, key algorithm events of the Gablonsky backend
+//! ([`crate::direct::Direct`]; CDirect has no tracing) are written to a `TraceWriter`. This
+//! allows line-by-line comparison of Rust output with NLOPT C output produced by a matching
+//! tracing shim.
 //!
 //! The trace output format is a series of tagged lines:
 //! ```text
@@ -10,7 +11,7 @@
 //! TRACE ITER t=<n> selected=<count> minf=<val> nfev=<n>
 //! TRACE SELECT j=<n> rect=<idx> level=<lev> f=<val>
 //! TRACE SAMPLE rect=<parent> dim=<d> pos_idx=<p> pos_f=<f> neg_idx=<n> neg_f=<f>
-//! TRACE DIVIDE rect=<parent> dim_order=[d1,d2,...] lengths_after=[l1,l2,...]
+//! TRACE DIVIDE rect=<parent> maxi=<m> dims=[d1,d2,...] lengths_after=[l1,l2,...]
 //! TRACE ENDITER t=<n> minf=<val> minpos=<idx> nfev=<n>
 //! ```
 

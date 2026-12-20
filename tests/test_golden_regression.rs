@@ -22,7 +22,7 @@ use nlopt_ffi::{
 
 use direct_nlopt::cdirect::CDirect;
 use direct_nlopt::direct::Direct;
-use direct_nlopt::types::{DirectAlgorithm, DirectOptions};
+use direct_nlopt::types::{DirectAlgorithm, DirectOptions, Engine};
 
 use serde::{Deserialize, Serialize};
 
@@ -192,7 +192,16 @@ extern "C" fn styblinski_tang_nlopt(
 // Rust objective functions
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn sphere_rust(x: &[f64]) -> f64 { x.iter().map(|&xi| xi * xi).sum() }
+// NOTE: these perform exactly the same floating-point operations in the same order as the
+// extern "C" twins above (sequential accumulation). Iterator `.sum()` / `10n + sum(...)` would
+// associate differently and break bitwise C-vs-Rust comparison.
+fn sphere_rust(x: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for &xi in x {
+        sum += xi * xi;
+    }
+    sum
+}
 
 fn rosenbrock_rust(x: &[f64]) -> f64 {
     let mut sum = 0.0;
@@ -203,19 +212,30 @@ fn rosenbrock_rust(x: &[f64]) -> f64 {
 }
 
 fn rastrigin_rust(x: &[f64]) -> f64 {
-    let n = x.len() as f64;
-    10.0 * n + x.iter().map(|&xi| xi * xi - 10.0 * (2.0 * std::f64::consts::PI * xi).cos()).sum::<f64>()
+    let mut sum = 10.0 * x.len() as f64;
+    for &xi in x {
+        sum += xi * xi - 10.0 * (2.0 * std::f64::consts::PI * xi).cos();
+    }
+    sum
 }
 
 fn ackley_rust(x: &[f64]) -> f64 {
-    let n = x.len() as f64;
-    let sum_sq: f64 = x.iter().map(|&xi| xi * xi).sum();
-    let sum_cos: f64 = x.iter().map(|&xi| (2.0 * std::f64::consts::PI * xi).cos()).sum();
-    -20.0 * (-0.2 * (sum_sq / n).sqrt()).exp() - (sum_cos / n).exp() + 20.0 + std::f64::consts::E
+    let mut sum_sq = 0.0;
+    let mut sum_cos = 0.0;
+    for &xi in x {
+        sum_sq += xi * xi;
+        sum_cos += (2.0 * std::f64::consts::PI * xi).cos();
+    }
+    let nd = x.len() as f64;
+    -20.0 * (-0.2 * (sum_sq / nd).sqrt()).exp() - (sum_cos / nd).exp() + 20.0 + std::f64::consts::E
 }
 
 fn styblinski_tang_rust(x: &[f64]) -> f64 {
-    x.iter().map(|&xi| xi.powi(4) - 16.0 * xi.powi(2) + 5.0 * xi).sum::<f64>() / 2.0
+    let mut sum = 0.0;
+    for &xi in x {
+        sum += xi.powi(4) - 16.0 * xi.powi(2) + 5.0 * xi;
+    }
+    sum / 2.0
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -323,6 +343,23 @@ fn golden_path(function: &str, algorithm: &str, dim: usize) -> PathBuf {
 // Helper: run NLOPT C via Gablonsky translation and save/load golden file
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Context of [`counting_objective`]: forwards to the plain C objective and counts calls.
+struct CallCounter {
+    func: DirectObjFunc,
+    calls: usize,
+}
+
+extern "C" fn counting_objective(
+    n: c_int,
+    x: *const c_double,
+    undef: *mut c_int,
+    data: *mut c_void,
+) -> c_double {
+    let c = unsafe { &mut *(data as *mut CallCounter) };
+    c.calls += 1;
+    (c.func)(n, x, undef, std::ptr::null_mut())
+}
+
 fn run_gablonsky_c(
     config: &TestConfig,
     dim: usize,
@@ -347,7 +384,10 @@ fn run_gablonsky_c(
         algorithm: c_algo,
     };
 
-    let result = unsafe { runner.run(config.direct_func, std::ptr::null_mut()) };
+    // `direct_optimize()` does not export `numfunc`; the number of objective calls is the same
+    // number for runs that no stop request interrupts (as here).
+    let mut counter = CallCounter { func: config.direct_func, calls: 0 };
+    let result = unsafe { runner.run(counting_objective, &mut counter as *mut CallCounter as *mut c_void) };
 
     GoldenResult {
         function: config.name.to_string(),
@@ -359,8 +399,8 @@ fn run_gablonsky_c(
         magic_eps: config.magic_eps,
         x: result.x,
         fun: result.minf,
-        nfev: 0,  // Gablonsky wrapper doesn't expose nfev directly; set from Rust comparison
-        nit: 0,   // Same for nit
+        nfev: counter.calls,
+        nit: 0,   // direct_optimize() does not export the iteration count
         return_code: result.return_code as i32,
     }
 }
@@ -449,7 +489,14 @@ fn ensure_golden_cdirect(
 // Comparison helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Both engines must reproduce the golden (C) result bit for bit.
 fn compare_gablonsky(golden: &GoldenResult, config: &TestConfig, rust_algo: DirectAlgorithm) {
+    for engine in [Engine::Reference, Engine::Fast] {
+        compare_gablonsky_engine(golden, config, rust_algo, engine);
+    }
+}
+
+fn compare_gablonsky_engine(golden: &GoldenResult, config: &TestConfig, rust_algo: DirectAlgorithm, engine: Engine) {
     let dim = golden.dimension;
     let bounds: Vec<(f64, f64)> = golden.lower_bounds.iter()
         .zip(golden.upper_bounds.iter())
@@ -467,6 +514,7 @@ fn compare_gablonsky(golden: &GoldenResult, config: &TestConfig, rust_algo: Dire
         fglobal_reltol: 0.0,
         algorithm: rust_algo,
         parallel: false,
+        engine,
         ..Default::default()
     };
 
@@ -474,29 +522,63 @@ fn compare_gablonsky(golden: &GoldenResult, config: &TestConfig, rust_algo: Dire
     let result = solver.minimize(None).unwrap();
 
     println!(
-        "  {}_{dim}d {}: golden x={:?} fun={:.15e}, rust x={:?} fun={:.15e}",
+        "  {}_{dim}d {} ({engine:?}): golden x={:?} fun={:.15e}, rust x={:?} fun={:.15e}",
         config.name, golden.algorithm, golden.x, golden.fun, result.x, result.fun
     );
 
-    // Exact comparison for nfev when golden has it
-    // nit comparison skipped for Gablonsky as C wrapper doesn't expose it
-
-    // Approximate comparison for x and fun (1e-15 tolerance)
-    let tol = 1e-15;
-    assert!(
-        (result.fun - golden.fun).abs() <= tol + tol * golden.fun.abs(),
-        "{} {}d {} fun mismatch: golden={:.17e} rust={:.17e} diff={:.2e}",
-        config.name, dim, golden.algorithm, golden.fun, result.fun,
-        (result.fun - golden.fun).abs()
+    // Bitwise comparison of x, fun, return code and nfev (the number of objective calls the C
+    // reference made; `nit` is not exported by C and not compared). The evaluation-trace hash
+    // is covered by tests/test_differential_gablonsky.rs. The golden floats are re-parsed with
+    // `str::parse::<f64>` (correctly rounded): serde_json's default float parser is not
+    // guaranteed to round-trip bit-exactly.
+    assert_eq!(
+        result.nfev, golden.nfev,
+        "{} {}d {} nfev mismatch: golden={} rust={}",
+        config.name, dim, golden.algorithm, golden.nfev, result.nfev
     );
-
-    for (i, (r, g)) in result.x.iter().zip(golden.x.iter()).enumerate() {
-        assert!(
-            (r - g).abs() <= tol + tol * g.abs(),
-            "{} {}d {} x[{}] mismatch: golden={:.17e} rust={:.17e} diff={:.2e}",
-            config.name, dim, golden.algorithm, i, g, r, (r - g).abs()
+    let (gx, gfun) = golden_exact_floats(&golden_path(config.name, &golden.algorithm, dim));
+    assert_eq!(
+        result.fun.to_bits(),
+        gfun.to_bits(),
+        "{} {}d {} fun mismatch: golden={:.17e} rust={:.17e}",
+        config.name, dim, golden.algorithm, gfun, result.fun
+    );
+    assert_eq!(gx.len(), result.x.len());
+    for (i, (r, g)) in result.x.iter().zip(gx.iter()).enumerate() {
+        assert_eq!(
+            r.to_bits(),
+            g.to_bits(),
+            "{} {}d {} x[{}] mismatch: golden={:.17e} rust={:.17e}",
+            config.name, dim, golden.algorithm, i, g, r
         );
     }
+    assert_eq!(
+        result.return_code as i32, golden.return_code,
+        "{} {}d {} return code mismatch: golden={} rust={}",
+        config.name, dim, golden.algorithm, golden.return_code, result.return_code as i32
+    );
+}
+
+/// Read `x` and `fun` of a golden file with correctly-rounded float parsing.
+fn golden_exact_floats(path: &std::path::Path) -> (Vec<f64>, f64) {
+    let text = std::fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("Failed to read golden file {:?}: {}", path, e));
+    let xs = text
+        .split("\"x\": [")
+        .nth(1)
+        .and_then(|t| t.split(']').next())
+        .unwrap_or_else(|| panic!("no \"x\" array in {:?}", path));
+    let x: Vec<f64> = xs
+        .split(',')
+        .map(|t| t.trim().parse::<f64>().unwrap_or_else(|e| panic!("bad x entry {:?} in {:?}: {}", t, path, e)))
+        .collect();
+    let fun = text
+        .split("\"fun\":")
+        .nth(1)
+        .and_then(|t| t.split(',').next())
+        .map(|t| t.trim().parse::<f64>().unwrap_or_else(|e| panic!("bad fun {:?} in {:?}: {}", t, path, e)))
+        .unwrap_or_else(|| panic!("no \"fun\" in {:?}", path));
+    (x, fun)
 }
 
 fn compare_cdirect(golden: &GoldenResult, config: &TestConfig, rust_algo: DirectAlgorithm) {
@@ -529,39 +611,83 @@ fn compare_cdirect(golden: &GoldenResult, config: &TestConfig, rust_algo: Direct
         result.x, result.fun, result.nfev
     );
 
-    // Exact comparison for nfev
-    if golden.nfev > 0 {
-        assert_eq!(
-            result.nfev, golden.nfev,
-            "{} {}d {} nfev mismatch: golden={} rust={}",
-            config.name, dim, golden.algorithm, golden.nfev, result.nfev
-        );
-    }
+    // The serial CDirect path is a literal port of cdirect.c: x, f and nfev are bit-identical.
+    assert_eq!(
+        result.nfev, golden.nfev,
+        "{} {}d {} nfev mismatch: golden={} rust={}",
+        config.name, dim, golden.algorithm, golden.nfev, result.nfev
+    );
+    // The golden floats are re-parsed with `str::parse::<f64>` (see `golden_exact_floats`):
+    // serde_json's default float parser is not guaranteed to round-trip bit-exactly.
+    let (gx, gfun) = golden_exact_floats(&golden_path(config.name, &golden.algorithm, dim));
+    assert_eq!(
+        result.fun.to_bits(), gfun.to_bits(),
+        "{} {}d {} fun mismatch: golden={:.17e} rust={:.17e}",
+        config.name, dim, golden.algorithm, gfun, result.fun
+    );
+    let xb = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<u64>>();
+    assert_eq!(
+        xb(&result.x), xb(&gx),
+        "{} {}d {} x mismatch: golden={:?} rust={:?}",
+        config.name, dim, golden.algorithm, gx, result.x
+    );
+}
 
-    // CDirect uses BTreeMap (Rust) vs rb_tree (C). For functions with many
-    // near-equal rectangle values (e.g. Rosenbrock), tie-breaking in tree
-    // ordering can differ, leading to different subdivision sequences.
-    // Use 1e-15 for simple functions, fall back to looser tolerance if needed.
-    let tol = 1e-15;
-    let fun_ok = (result.fun - golden.fun).abs() <= tol + tol * golden.fun.abs();
-    let x_ok = result.x.iter().zip(golden.x.iter())
-        .all(|(r, g)| (r - g).abs() <= tol + tol * g.abs());
-
-    if !fun_ok || !x_ok {
-        // Fall back to loose tolerance (1e-4) for cases where tree ordering
-        // causes different subdivision paths. Still verify solution quality.
-        let loose_tol = 1e-4;
-        assert!(
-            (result.fun - golden.fun).abs() <= loose_tol + loose_tol * golden.fun.abs(),
-            "{} {}d {} fun mismatch even at loose tol: golden={:.17e} rust={:.17e} diff={:.2e}",
-            config.name, dim, golden.algorithm, golden.fun, result.fun,
-            (result.fun - golden.fun).abs()
-        );
-        println!(
-            "  NOTE: {} {}d {} uses loose tolerance (tree ordering differences)",
-            config.name, dim, golden.algorithm
-        );
+/// Regenerate every `tests/golden/*_gablonsky_*.json` from the C reference (`direct_optimize()`
+/// linked by `--features nlopt-compare`), overwriting existing files:
+///
+///   cargo test --release --features nlopt-compare --test test_golden_regression \
+///       regenerate_gablonsky_golden_files -- --ignored
+///
+/// `nfev` is the number of objective calls made by C. Review the resulting
+/// `git diff tests/golden`: it must be empty unless the C reference or the configs in
+/// `TEST_CONFIGS` changed.
+#[test]
+#[ignore = "rewrites tests/golden/*gablonsky*.json from the C reference; see the doc comment"]
+fn regenerate_gablonsky_golden_files() {
+    std::fs::create_dir_all(golden_dir()).unwrap();
+    let mut count = 0;
+    for config in TEST_CONFIGS {
+        for &dim in config.dims {
+            for &(algo_name, c_algo, _) in GABLONSKY_ALGOS {
+                let golden = run_gablonsky_c(config, dim, c_algo, algo_name);
+                let json = serde_json::to_string_pretty(&golden).unwrap();
+                let path = golden_path(config.name, algo_name, dim);
+                std::fs::write(&path, &json)
+                    .unwrap_or_else(|e| panic!("Failed to write golden file {:?}: {}", path, e));
+                count += 1;
+            }
+        }
     }
+    println!("Regenerated {} gablonsky golden files from the C reference", count);
+}
+
+/// Regenerate every `tests/golden/*_cdirect_*.json` from the C reference (`cdirect()` linked by
+/// `--features nlopt-compare`), overwriting existing files:
+///
+///   cargo test --release --features nlopt-compare --test test_golden_regression \
+///       regenerate_cdirect_golden_files -- --ignored
+///
+/// Review the resulting `git diff tests/golden`: it must be empty unless the C reference or
+/// the configs in `TEST_CONFIGS` changed.
+#[test]
+#[ignore = "rewrites tests/golden/*cdirect*.json from the C reference; see the doc comment"]
+fn regenerate_cdirect_golden_files() {
+    std::fs::create_dir_all(golden_dir()).unwrap();
+    let mut count = 0;
+    for config in TEST_CONFIGS {
+        for &dim in config.dims {
+            for &(algo_name, which_alg, _) in CDIRECT_ALGOS {
+                let golden = run_cdirect_c(config, dim, which_alg, algo_name);
+                let json = serde_json::to_string_pretty(&golden).unwrap();
+                let path = golden_path(config.name, algo_name, dim);
+                std::fs::write(&path, &json)
+                    .unwrap_or_else(|e| panic!("Failed to write golden file {:?}: {}", path, e));
+                count += 1;
+            }
+        }
+    }
+    println!("Regenerated {} cdirect golden files from the C reference", count);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

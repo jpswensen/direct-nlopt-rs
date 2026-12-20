@@ -183,13 +183,13 @@ fn test_asymmetric_bounds_sphere_gablonsky() {
     // Results should be identical
     for i in 0..res.c_x.len() {
         assert_eq!(
-            res.c_x[i], res.rust_x[i],
+            res.c_x[i].to_bits(), res.rust_x[i].to_bits(),
             "x[{}] mismatch: C={:.15e}, Rust={:.15e}",
             i, res.c_x[i], res.rust_x[i]
         );
     }
     assert_eq!(
-        res.c_minf, res.rust_minf,
+        res.c_minf.to_bits(), res.rust_minf.to_bits(),
         "minf mismatch: C={:.15e}, Rust={:.15e}",
         res.c_minf, res.rust_minf
     );
@@ -217,13 +217,13 @@ fn test_asymmetric_bounds_sphere_original() {
 
     for i in 0..res.c_x.len() {
         assert_eq!(
-            res.c_x[i], res.rust_x[i],
+            res.c_x[i].to_bits(), res.rust_x[i].to_bits(),
             "x[{}] mismatch: C={:.15e}, Rust={:.15e}",
             i, res.c_x[i], res.rust_x[i]
         );
     }
     assert_eq!(
-        res.c_minf, res.rust_minf,
+        res.c_minf.to_bits(), res.rust_minf.to_bits(),
         "minf mismatch: C={:.15e}, Rust={:.15e}",
         res.c_minf, res.rust_minf
     );
@@ -248,13 +248,13 @@ fn test_asymmetric_bounds_shifted_sphere_gablonsky() {
 
     for i in 0..res.c_x.len() {
         assert_eq!(
-            res.c_x[i], res.rust_x[i],
+            res.c_x[i].to_bits(), res.rust_x[i].to_bits(),
             "x[{}] mismatch: C={:.15e}, Rust={:.15e}",
             i, res.c_x[i], res.rust_x[i]
         );
     }
     assert_eq!(
-        res.c_minf, res.rust_minf,
+        res.c_minf.to_bits(), res.rust_minf.to_bits(),
         "minf mismatch: C={:.15e}, Rust={:.15e}",
         res.c_minf, res.rust_minf
     );
@@ -288,13 +288,13 @@ fn test_narrow_bounds_1d_gablonsky() {
 
     for i in 0..res.c_x.len() {
         assert_eq!(
-            res.c_x[i], res.rust_x[i],
+            res.c_x[i].to_bits(), res.rust_x[i].to_bits(),
             "x[{}] mismatch: C={:.15e}, Rust={:.15e}",
             i, res.c_x[i], res.rust_x[i]
         );
     }
     assert_eq!(
-        res.c_minf, res.rust_minf,
+        res.c_minf.to_bits(), res.rust_minf.to_bits(),
         "minf mismatch: C={:.15e}, Rust={:.15e}",
         res.c_minf, res.rust_minf
     );
@@ -327,13 +327,13 @@ fn test_narrow_bounds_1d_original() {
 
     for i in 0..res.c_x.len() {
         assert_eq!(
-            res.c_x[i], res.rust_x[i],
+            res.c_x[i].to_bits(), res.rust_x[i].to_bits(),
             "x[{}] mismatch: C={:.15e}, Rust={:.15e}",
             i, res.c_x[i], res.rust_x[i]
         );
     }
     assert_eq!(
-        res.c_minf, res.rust_minf,
+        res.c_minf.to_bits(), res.rust_minf.to_bits(),
         "minf mismatch: C={:.15e}, Rust={:.15e}",
         res.c_minf, res.rust_minf
     );
@@ -359,13 +359,13 @@ fn test_narrow_bounds_2d_mixed_gablonsky() {
 
     for i in 0..res.c_x.len() {
         assert_eq!(
-            res.c_x[i], res.rust_x[i],
+            res.c_x[i].to_bits(), res.rust_x[i].to_bits(),
             "x[{}] mismatch: C={:.15e}, Rust={:.15e}",
             i, res.c_x[i], res.rust_x[i]
         );
     }
     assert_eq!(
-        res.c_minf, res.rust_minf,
+        res.c_minf.to_bits(), res.rust_minf.to_bits(),
         "minf mismatch: C={:.15e}, Rust={:.15e}",
         res.c_minf, res.rust_minf
     );
@@ -394,13 +394,13 @@ fn test_wide_bounds_1d_gablonsky() {
 
     for i in 0..res.c_x.len() {
         assert_eq!(
-            res.c_x[i], res.rust_x[i],
+            res.c_x[i].to_bits(), res.rust_x[i].to_bits(),
             "x[{}] mismatch: C={:.15e}, Rust={:.15e}",
             i, res.c_x[i], res.rust_x[i]
         );
     }
     assert_eq!(
-        res.c_minf, res.rust_minf,
+        res.c_minf.to_bits(), res.rust_minf.to_bits(),
         "minf mismatch: C={:.15e}, Rust={:.15e}",
         res.c_minf, res.rust_minf
     );
@@ -428,13 +428,13 @@ fn test_wide_bounds_1d_original() {
 
     for i in 0..res.c_x.len() {
         assert_eq!(
-            res.c_x[i], res.rust_x[i],
+            res.c_x[i].to_bits(), res.rust_x[i].to_bits(),
             "x[{}] mismatch: C={:.15e}, Rust={:.15e}",
             i, res.c_x[i], res.rust_x[i]
         );
     }
     assert_eq!(
-        res.c_minf, res.rust_minf,
+        res.c_minf.to_bits(), res.rust_minf.to_bits(),
         "minf mismatch: C={:.15e}, Rust={:.15e}",
         res.c_minf, res.rust_minf
     );
@@ -460,13 +460,13 @@ fn test_wide_bounds_2d_gablonsky() {
 
     for i in 0..res.c_x.len() {
         assert_eq!(
-            res.c_x[i], res.rust_x[i],
+            res.c_x[i].to_bits(), res.rust_x[i].to_bits(),
             "x[{}] mismatch: C={:.15e}, Rust={:.15e}",
             i, res.c_x[i], res.rust_x[i]
         );
     }
     assert_eq!(
-        res.c_minf, res.rust_minf,
+        res.c_minf.to_bits(), res.rust_minf.to_bits(),
         "minf mismatch: C={:.15e}, Rust={:.15e}",
         res.c_minf, res.rust_minf
     );
@@ -496,13 +496,13 @@ fn test_wide_bounds_2d_original() {
 
     for i in 0..res.c_x.len() {
         assert_eq!(
-            res.c_x[i], res.rust_x[i],
+            res.c_x[i].to_bits(), res.rust_x[i].to_bits(),
             "x[{}] mismatch: C={:.15e}, Rust={:.15e}",
             i, res.c_x[i], res.rust_x[i]
         );
     }
     assert_eq!(
-        res.c_minf, res.rust_minf,
+        res.c_minf.to_bits(), res.rust_minf.to_bits(),
         "minf mismatch: C={:.15e}, Rust={:.15e}",
         res.c_minf, res.rust_minf
     );
@@ -657,13 +657,13 @@ fn test_positive_asymmetric_bounds_gablonsky() {
 
     for i in 0..res.c_x.len() {
         assert_eq!(
-            res.c_x[i], res.rust_x[i],
+            res.c_x[i].to_bits(), res.rust_x[i].to_bits(),
             "x[{}] mismatch: C={:.15e}, Rust={:.15e}",
             i, res.c_x[i], res.rust_x[i]
         );
     }
     assert_eq!(
-        res.c_minf, res.rust_minf,
+        res.c_minf.to_bits(), res.rust_minf.to_bits(),
         "minf mismatch: C={:.15e}, Rust={:.15e}",
         res.c_minf, res.rust_minf
     );
@@ -688,13 +688,13 @@ fn test_skewed_width_ratio_gablonsky() {
 
     for i in 0..res.c_x.len() {
         assert_eq!(
-            res.c_x[i], res.rust_x[i],
+            res.c_x[i].to_bits(), res.rust_x[i].to_bits(),
             "x[{}] mismatch: C={:.15e}, Rust={:.15e}",
             i, res.c_x[i], res.rust_x[i]
         );
     }
     assert_eq!(
-        res.c_minf, res.rust_minf,
+        res.c_minf.to_bits(), res.rust_minf.to_bits(),
         "minf mismatch: C={:.15e}, Rust={:.15e}",
         res.c_minf, res.rust_minf
     );
@@ -725,13 +725,13 @@ fn test_near_zero_lower_bound_gablonsky() {
 
     for i in 0..res.c_x.len() {
         assert_eq!(
-            res.c_x[i], res.rust_x[i],
+            res.c_x[i].to_bits(), res.rust_x[i].to_bits(),
             "x[{}] mismatch: C={:.15e}, Rust={:.15e}",
             i, res.c_x[i], res.rust_x[i]
         );
     }
     assert_eq!(
-        res.c_minf, res.rust_minf,
+        res.c_minf.to_bits(), res.rust_minf.to_bits(),
         "minf mismatch: C={:.15e}, Rust={:.15e}",
         res.c_minf, res.rust_minf
     );

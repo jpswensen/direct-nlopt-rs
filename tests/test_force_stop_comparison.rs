@@ -385,13 +385,13 @@ fn test_force_stop_objective_gablonsky() {
 
     // Same best valid results (triggering eval excluded in both)
     assert_eq!(
-        c_result.minf, rust_result.fun,
+        c_result.minf.to_bits(), rust_result.fun.to_bits(),
         "minf mismatch: C={:.15e}, Rust={:.15e}",
         c_result.minf, rust_result.fun
     );
     for i in 0..2 {
         assert_eq!(
-            c_result.x[i], rust_result.x[i],
+            c_result.x[i].to_bits(), rust_result.x[i].to_bits(),
             "x[{}] mismatch: C={:.15e}, Rust={:.15e}",
             i, c_result.x[i], rust_result.x[i]
         );
@@ -439,10 +439,10 @@ fn test_force_stop_objective_original() {
 
     assert_eq!(c_result.return_code, DirectReturnCodeC::DIRECT_FORCED_STOP);
     assert_eq!(rust_result.return_code, DirectReturnCode::ForcedStop);
-    assert_eq!(c_result.minf, rust_result.fun,
+    assert_eq!(c_result.minf.to_bits(), rust_result.fun.to_bits(),
         "minf mismatch: C={:.15e}, Rust={:.15e}", c_result.minf, rust_result.fun);
     for i in 0..2 {
-        assert_eq!(c_result.x[i], rust_result.x[i],
+        assert_eq!(c_result.x[i].to_bits(), rust_result.x[i].to_bits(),
             "x[{}] mismatch: C={:.15e}, Rust={:.15e}", i, c_result.x[i], rust_result.x[i]);
     }
 }
@@ -488,10 +488,10 @@ fn test_force_stop_objective_3d_gablonsky() {
 
     assert_eq!(c_result.return_code, DirectReturnCodeC::DIRECT_FORCED_STOP);
     assert_eq!(rust_result.return_code, DirectReturnCode::ForcedStop);
-    assert_eq!(c_result.minf, rust_result.fun,
+    assert_eq!(c_result.minf.to_bits(), rust_result.fun.to_bits(),
         "minf mismatch: C={:.15e}, Rust={:.15e}", c_result.minf, rust_result.fun);
     for i in 0..3 {
-        assert_eq!(c_result.x[i], rust_result.x[i],
+        assert_eq!(c_result.x[i].to_bits(), rust_result.x[i].to_bits(),
             "x[{}] mismatch: C={:.15e}, Rust={:.15e}", i, c_result.x[i], rust_result.x[i]);
     }
 }
@@ -652,10 +652,10 @@ fn test_force_stop_tight_threshold() {
     assert_eq!(c_result.return_code, DirectReturnCodeC::DIRECT_FORCED_STOP);
     assert_eq!(rust_result.return_code, DirectReturnCode::ForcedStop);
     // Same best valid results
-    assert_eq!(c_result.minf, rust_result.fun,
+    assert_eq!(c_result.minf.to_bits(), rust_result.fun.to_bits(),
         "minf mismatch: C={:.15e}, Rust={:.15e}", c_result.minf, rust_result.fun);
     for i in 0..2 {
-        assert_eq!(c_result.x[i], rust_result.x[i],
+        assert_eq!(c_result.x[i].to_bits(), rust_result.x[i].to_bits(),
             "x[{}] mismatch: C={:.15e}, Rust={:.15e}", i, c_result.x[i], rust_result.x[i]);
     }
 }

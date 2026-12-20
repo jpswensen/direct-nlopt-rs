@@ -33,16 +33,29 @@ pub enum DirectAlgorithm {
     /// NLOPT: `NLOPT_GN_DIRECT_L_RAND`, cdirect `which_alg=16`.
     Randomized,
 
-    /// Jones' original DIRECT, unscaled via SGJ cdirect.c.
-    /// NLOPT: `NLOPT_GN_DIRECT_NOSCAL`, cdirect_unscaled `which_alg=0`.
+    /// Jones' original DIRECT, unscaled via SGJ cdirect.c: runs `cdirect_unscaled()` with
+    /// `which_alg=0`, the algorithm the name `NLOPT_GN_DIRECT_NOSCAL` intends.
+    ///
+    /// **`nlopt_optimize(NLOPT_GN_DIRECT_NOSCAL)` does not run this.** In NLopt 2.10.1
+    /// (`src/api/optimize.c`) the `*_NOSCAL` case computes `which_alg` by comparing against the
+    /// *scaled* enum values, so for all three `*_NOSCAL` names NLopt actually runs DIRECT-L
+    /// unscaled (`which_alg=13`). This variant keeps the intended mapping; to reproduce
+    /// NLopt's behaviour use [`DirectAlgorithm::LocallyBiasedUnscaled`]. See `DIFFERENCES.md`.
     OriginalUnscaled,
 
     /// DIRECT-L, unscaled via SGJ cdirect.c.
-    /// NLOPT: `NLOPT_GN_DIRECT_L_NOSCAL`, cdirect_unscaled `which_alg=13`.
+    /// NLOPT: `NLOPT_GN_DIRECT_L_NOSCAL`, cdirect_unscaled `which_alg=13`. This is also what
+    /// `nlopt_optimize` runs for `NLOPT_GN_DIRECT_NOSCAL` and `NLOPT_GN_DIRECT_L_RAND_NOSCAL`
+    /// (see [`DirectAlgorithm::OriginalUnscaled`]).
     LocallyBiasedUnscaled,
 
-    /// DIRECT-L Randomized, unscaled via SGJ cdirect.c.
-    /// NLOPT: `NLOPT_GN_DIRECT_L_RAND_NOSCAL`, cdirect_unscaled `which_alg=16`.
+    /// DIRECT-L Randomized, unscaled via SGJ cdirect.c: runs `cdirect_unscaled()` with
+    /// `which_alg=16`, the algorithm the name `NLOPT_GN_DIRECT_L_RAND_NOSCAL` intends.
+    ///
+    /// **`nlopt_optimize(NLOPT_GN_DIRECT_L_RAND_NOSCAL)` does not run this**: because of the same
+    /// `which_alg` dispatch in NLopt 2.10.1's `src/api/optimize.c` it runs DIRECT-L unscaled
+    /// (`which_alg=13`, not randomized). To reproduce NLopt's behaviour use
+    /// [`DirectAlgorithm::LocallyBiasedUnscaled`]. See `DIFFERENCES.md`.
     LocallyBiasedRandomizedUnscaled,
 
     /// Jones' original DIRECT via Gablonsky Fortran→C translation.
@@ -138,12 +151,19 @@ pub type Bounds = Vec<(f64, f64)>;
 ///
 /// Matches NLOPT's `direct_objective_func`:
 /// - `x`: current point (dimension n)
-/// - Returns: function value (return `f64::NAN` or `f64::INFINITY` for infeasible points)
+/// - Returns: function value. Non-finite values: the Gablonsky backend treats NaN, `+inf` and
+///   `-inf` as infeasible (hidden constraint); the CDirect backend treats NaN as a hidden
+///   constraint (an extension) and stores `±inf` as ordinary values, like NLopt.
+///
+/// With `DirectOptions::parallel` the function is called from several threads at once, so it
+/// must be thread-safe and should be a pure function of `x`: the results are then identical to
+/// a serial run.
 pub type ObjectiveFn = dyn Fn(&[f64]) -> f64 + Send + Sync;
 
 /// Callback function for progress monitoring and early stopping.
 ///
-/// Called after each iteration with the current best point and value.
+/// Called with the current best point and value: by CDirect after every iteration that does not
+/// end the run, by the Gablonsky backend after every iteration that improved the best point.
 /// - `x`: current best point
 /// - `fun`: current best function value
 /// - `nfev`: total function evaluations so far
@@ -174,10 +194,10 @@ pub struct LinearConstraint {
 
 /// A set of inequality constraints for the DIRECT optimizer.
 ///
-/// Constraints are converted into an infeasibility wrapper around the objective
-/// function: any point violating a constraint returns `f64::INFINITY`, which
-/// the Gablonsky backend handles via `replace_infeasible()` and the CDirect
-/// backend treats as a dominated rectangle.
+/// Constraints are converted into an infeasibility wrapper around the objective function: any
+/// point violating a constraint returns `f64::INFINITY` (the objective is not called there),
+/// which the Gablonsky backend handles via `replace_infeasible()` and the CDirect backend stores
+/// as an ordinary `+inf` value (that rectangle is never preferred over a finite one).
 ///
 /// When no constraints are present, the objective function passes through
 /// unchanged, preserving bit-exact equivalence with NLOPT C.
@@ -198,16 +218,47 @@ pub const DIRECT_UNKNOWN_FGLOBAL: f64 = f64::NEG_INFINITY;
 /// Default relative tolerance for fglobal (0.0 means exact match required).
 pub const DIRECT_UNKNOWN_FGLOBAL_RELTOL: f64 = 0.0;
 
+/// Implementation engine of either backend.
+///
+/// Both engines produce identical results: the same objective-call sequence and bit-identical
+/// `x`, `fun`, `nfev`, `nit` and return code. They differ only in the data structures behind the
+/// per-depth lists (Gablonsky) or the rectangle tree (CDirect), and therefore in speed. The
+/// choice is made at the start of every run.
+///
+/// Fast falls back to the Reference algorithms where its invariants do not hold: CDirect
+/// permanently for the rest of the run, Gablonsky per depth list (a list that receives an
+/// infeasible, replaced or force-stopped node is served by C's linear walks from then on).
+/// The `cross-check` cargo feature runs Fast in lockstep with Reference and panics on the first
+/// difference (testing only; slow).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Engine {
+    /// The literal port of the C code: the oracle for [`Engine::Fast`] and the fallback.
+    Reference,
+    /// Optimised data structures (the default); results identical to [`Engine::Reference`].
+    #[default]
+    Fast,
+}
+
 /// Configuration options for the DIRECT optimizer.
 ///
 /// Matches the parameters accepted by NLOPT's `direct_optimize()` and `cdirect()`.
 #[derive(Debug, Clone)]
 pub struct DirectOptions {
-    /// Maximum number of function evaluations. 0 means no limit.
+    /// Maximum number of function evaluations.
+    ///
+    /// `0` means no limit for the CDirect backend (which stops exactly at the limit); the
+    /// Gablonsky backend then uses C's default budget of 100 000 evaluations (`MAXFUNC - 1000`)
+    /// and, like C, checks the limit once per iteration, so `nfev` can end above it. The
+    /// Gablonsky backend also sizes its rectangle storage from this value
+    /// (`MAXFUNC = max_feval + 1000 + max_feval / 2`).
     pub max_feval: usize,
 
-    /// Maximum number of iterations. 0 means no limit.
-    /// For Gablonsky translation, -1 means unlimited (matching NLOPT).
+    /// Maximum number of iterations.
+    ///
+    /// `0` means no limit for the CDirect backend, where this is an extension (NLopt's `cdirect`
+    /// has no iteration limit). For the Gablonsky backend `0` selects C's default cap of
+    /// `MAXFUNC / 5` iterations; a positive value also sets the depth capacity
+    /// (`MAXDEEP = max_iter + 1000`).
     pub max_iter: usize,
 
     /// Maximum wall-clock time in seconds. 0.0 means no limit.
@@ -216,24 +267,41 @@ pub struct DirectOptions {
     /// Jones' epsilon parameter for the potentially-optimal test.
     /// Controls the balance between global and local search.
     /// Default: 0.0 (from `nlopt_get_param(opt, "magic_eps", 0.0)`).
+    ///
+    /// Gablonsky backend: a negative value selects Jones' update formula (`eps` becomes
+    /// `max(1e-4 * |minf|, |magic_eps|)` after every iteration). CDirect backend: used as given
+    /// (NLopt's `cdirect` has no update formula).
     pub magic_eps: f64,
 
-    /// Absolute epsilon for the potentially-optimal test.
+    /// Absolute epsilon for the potentially-optimal test (Gablonsky backend only; CDirect
+    /// ignores it, as NLopt's `cdirect` has no such parameter).
     /// Default: 0.0 (from `nlopt_get_param(opt, "magic_eps_abs", 0.0)`).
     pub magic_eps_abs: f64,
 
-    /// Volume relative tolerance. Optimization stops when the volume of the
-    /// smallest rectangle is less than this fraction of the original volume.
+    /// Volume relative tolerance (Gablonsky backend only; CDirect ignores it). Optimization
+    /// stops when the volume of the rectangle whose centre is the best point so far is at most
+    /// this fraction of the original volume.
     /// Default: 0.0 (disabled). Internally mapped to -1.0 when <= 0 by NLOPT.
     pub volume_reltol: f64,
 
-    /// Sigma relative tolerance. Optimization stops when the measure of the
-    /// potentially-optimal rectangles is below this threshold.
+    /// Sigma relative tolerance (Gablonsky backend only; CDirect ignores it). Optimization
+    /// stops when the measure of the rectangle whose centre is the best point so far is at most
+    /// `100 * sigma_reltol`.
     /// Default: -1.0 (disabled), matching `nlopt_get_param(opt, "sigma_reltol", -1.0)`.
     pub sigma_reltol: f64,
 
     /// Known global minimum value. Set to `DIRECT_UNKNOWN_FGLOBAL` if unknown.
-    /// When known, optimization stops when `f <= fglobal + fglobal_reltol * |fglobal|`.
+    ///
+    /// Gablonsky backend: at the end of an iteration the run stops (`GlobalFound`) when
+    /// `minf <= fglobal + fglobal_reltol * |fglobal|` (`minf <= fglobal_reltol` when
+    /// `fglobal == 0`); with `fglobal_reltol == 0` that is `minf <= fglobal`.
+    ///
+    /// CDirect backend: with `fglobal_reltol == 0` this is exactly NLopt's `stopval`
+    /// (`minf_max`): the run stops as soon as an evaluation yields `minf < fglobal`
+    /// (strict), or at the end of an iteration that improved `minf` to `minf <= fglobal`.
+    /// A positive `fglobal_reltol` is an extension (NLopt's `cdirect` has no such
+    /// parameter): the threshold becomes `fglobal + fglobal_reltol * |fglobal|`
+    /// (`fglobal_reltol` itself when `fglobal == 0`), with the same strict comparison.
     pub fglobal: f64,
 
     /// Relative tolerance for the global minimum test.
@@ -245,31 +313,56 @@ pub struct DirectOptions {
 
     /// Enable parallel function evaluation using rayon.
     /// When `false`, evaluation order is identical to NLOPT C (bit-exact results).
+    /// On both backends `true` returns the same results as `false` for a pure objective
+    /// (`x`, `fun`, `nfev`, `nit`, return code): only the order in which the objective is
+    /// called changes. CDirect additionally makes a few speculative calls that the serial
+    /// algorithm would not make; they are discarded and not counted in `nfev`. A `max_time`
+    /// that expires while a batch is being evaluated ends the run at a timing-dependent point;
+    /// so does a stop that the objective itself raises through `Direct::force_stop` in the
+    /// middle of a concurrent batch (low-level API). Callback stops stay deterministic.
     pub parallel: bool,
 
-    /// Enable batch parallelization across multiple selected rectangles.
+    /// Enable batch parallelization across multiple selected rectangles (Gablonsky backend; the
+    /// CDirect backend always works on a whole iteration and ignores this).
     /// When `true` (and `parallel` is also `true`), ALL sample points from
     /// ALL selected rectangles in an iteration are collected and evaluated
-    /// in a single parallel batch, rather than per-rectangle.
+    /// in a single parallel batch, rather than per-rectangle. The results are then applied
+    /// rectangle by rectangle in the serial order.
     /// This can improve throughput when the objective function is expensive.
-    /// Results may differ from sequential mode due to evaluation order.
+    /// For a pure objective the results are identical to sequential mode (also at the `-4` /
+    /// `-6` capacity exits); only the order of the objective calls differs. Builder:
+    /// `.parallel_batch(true)`.
     pub parallel_batch: bool,
 
     /// Minimum number of function evaluations required to use parallel evaluation.
     /// When the number of points to evaluate is below this threshold, the serial
     /// path is used even if `parallel` is `true`. This avoids rayon thread-pool
-    /// overhead for small batches where parallelism doesn't pay off.
+    /// overhead for small batches where parallelism doesn't pay off. The batch is the points of
+    /// one rectangle (Gablonsky `parallel`), of one iteration (Gablonsky `parallel_batch`) or
+    /// the speculative points of an iteration (CDirect).
     ///
-    /// Typical rayon overhead is 1–5 µs per task spawn. For objective functions
-    /// that take less than a few microseconds, the overhead dominates unless
-    /// the batch is large enough. A threshold of 4 works well in practice:
-    /// it falls back to serial for 1D and 2D problems (which produce only 2–4
-    /// sample points per rectangle) while still parallelizing higher-dimensional
-    /// problems and batch evaluations.
+    /// Rayon's per-task overhead dominates for objective functions that take only a few
+    /// microseconds, so small batches are better run serially. With the default of 4, the
+    /// 2-point batches of a one-dimensional problem stay serial.
     ///
     /// Set to 1 to always parallelize when `parallel` is `true`.
     /// Default: 4.
     pub min_parallel_evals: usize,
+
+    /// Seed for the randomized CDirect variants (`Randomized`,
+    /// `LocallyBiasedRandomizedUnscaled`). The run owns a private MT19937 generator
+    /// (NLopt's `mt19937ar.c`), initialised exactly like `nlopt_srand(seed)` /
+    /// `nlopt_init_genrand(seed)` (only the low 32 bits of `seed` matter), so a seeded run
+    /// reproduces NLopt's randomized `cdirect.c` bit for bit. Ignored by all other variants.
+    ///
+    /// Default: 5489, the canonical MT19937 default seed. (NLopt itself seeds from the
+    /// clock unless the caller invokes `nlopt_srand`; a fixed default keeps runs
+    /// reproducible.)
+    pub seed: u64,
+
+    /// Implementation engine. See [`Engine`]. Default: `Fast`; `Reference` is the literal C port,
+    /// selectable as the fallback. The results are identical.
+    pub engine: Engine,
 }
 
 impl Default for DirectOptions {
@@ -289,6 +382,8 @@ impl Default for DirectOptions {
             parallel: false,
             parallel_batch: false,
             min_parallel_evals: 4,
+            seed: 5489,
+            engine: Engine::Fast,
         }
     }
 }
@@ -306,7 +401,9 @@ pub struct DirectResult {
     /// Best function value found.
     pub fun: f64,
 
-    /// Total number of function evaluations.
+    /// Total number of function evaluations: C's `numfunc` for the Gablonsky backend, the number
+    /// of counted objective calls for CDirect (speculative calls of `parallel` runs are not
+    /// counted).
     pub nfev: usize,
 
     /// Total number of iterations.
@@ -378,6 +475,9 @@ impl fmt::Display for DirectReturnCode {
             Self::InitFailed => write!(f, "Initialization failed"),
             Self::SamplePointsFailed => write!(f, "Sample points creation failed"),
             Self::SampleFailed => write!(f, "Function evaluation failed"),
+            Self::CapacityExceeded => {
+                write!(f, "Depth or selection capacity exceeded (DIRECT code -6)")
+            }
             Self::OutOfMemory => write!(f, "Out of memory"),
             Self::InvalidArgs => write!(f, "Invalid arguments"),
             Self::ForcedStop => write!(f, "Optimization forced to stop"),
@@ -387,6 +487,7 @@ impl fmt::Display for DirectReturnCode {
             Self::VolTol => write!(f, "Volume tolerance reached"),
             Self::SigmaTol => write!(f, "Sigma tolerance reached"),
             Self::MaxTimeExceeded => write!(f, "Maximum time exceeded"),
+            Self::NoFreeDimensions => write!(f, "All dimensions fixed (lb == ub): objective evaluated once"),
         }
     }
 }
@@ -527,6 +628,7 @@ mod tests {
         assert!(!opts.parallel);
         assert!(!opts.parallel_batch);
         assert_eq!(opts.min_parallel_evals, 4);
+        assert_eq!(opts.seed, 5489);
     }
 
     #[test]

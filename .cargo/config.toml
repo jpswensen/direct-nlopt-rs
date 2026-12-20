@@ -1,0 +1,7 @@
+# Build the Rust crate for the host CPU so LLVM can use its full ISA (AVX2, FMA, ...).
+# This does not change floating-point results: rustc never contracts a*b+c into an FMA
+# unless `mul_add` is called explicitly, so do not use `mul_add` in core algorithm code.
+# The C reference compiled by build.rs gets no -march (see build.rs), so the parity
+# baseline does not depend on this setting. Binaries built here are not portable.
+[build]
+rustflags = ["-C", "target-cpu=native"]

@@ -124,17 +124,17 @@ fn test_sphere_original_comparison() {
 
     // ── Verify IDENTICAL results ──
     assert_eq!(
-        c_result.x[0], rust_result.x[0],
+        c_result.x[0].to_bits(), rust_result.x[0].to_bits(),
         "x[0] mismatch: C={:.15e}, Rust={:.15e}",
         c_result.x[0], rust_result.x[0]
     );
     assert_eq!(
-        c_result.x[1], rust_result.x[1],
+        c_result.x[1].to_bits(), rust_result.x[1].to_bits(),
         "x[1] mismatch: C={:.15e}, Rust={:.15e}",
         c_result.x[1], rust_result.x[1]
     );
     assert_eq!(
-        c_result.minf, rust_result.fun,
+        c_result.minf.to_bits(), rust_result.fun.to_bits(),
         "minf mismatch: C={:.15e}, Rust={:.15e}",
         c_result.minf, rust_result.fun
     );
@@ -190,9 +190,9 @@ fn test_sphere_original_comparison_maxiter50() {
     println!("C:    x=[{:.15e}, {:.15e}], minf={:.15e}, nfev={}", c_result.x[0], c_result.x[1], c_result.minf, c_nfev);
     println!("Rust: x=[{:.15e}, {:.15e}], minf={:.15e}, nfev={}", rust_result.x[0], rust_result.x[1], rust_result.fun, rust_result.nfev);
 
-    assert_eq!(c_result.x[0], rust_result.x[0], "x[0] mismatch at maxiter=50");
-    assert_eq!(c_result.x[1], rust_result.x[1], "x[1] mismatch at maxiter=50");
-    assert_eq!(c_result.minf, rust_result.fun, "minf mismatch at maxiter=50");
+    assert_eq!(c_result.x[0].to_bits(), rust_result.x[0].to_bits(), "x[0] mismatch at maxiter=50");
+    assert_eq!(c_result.x[1].to_bits(), rust_result.x[1].to_bits(), "x[1] mismatch at maxiter=50");
+    assert_eq!(c_result.minf.to_bits(), rust_result.fun.to_bits(), "minf mismatch at maxiter=50");
     assert_eq!(c_nfev, rust_result.nfev, "nfev mismatch at maxiter=50");
 }
 
@@ -240,9 +240,9 @@ fn test_sphere_original_comparison_maxfeval500() {
     println!("C:    x=[{:.15e}, {:.15e}], minf={:.15e}, nfev={}", c_result.x[0], c_result.x[1], c_result.minf, c_nfev);
     println!("Rust: x=[{:.15e}, {:.15e}], minf={:.15e}, nfev={}", rust_result.x[0], rust_result.x[1], rust_result.fun, rust_result.nfev);
 
-    assert_eq!(c_result.x[0], rust_result.x[0], "x[0] mismatch at maxfeval=500");
-    assert_eq!(c_result.x[1], rust_result.x[1], "x[1] mismatch at maxfeval=500");
-    assert_eq!(c_result.minf, rust_result.fun, "minf mismatch at maxfeval=500");
+    assert_eq!(c_result.x[0].to_bits(), rust_result.x[0].to_bits(), "x[0] mismatch at maxfeval=500");
+    assert_eq!(c_result.x[1].to_bits(), rust_result.x[1].to_bits(), "x[1] mismatch at maxfeval=500");
+    assert_eq!(c_result.minf.to_bits(), rust_result.fun.to_bits(), "minf mismatch at maxfeval=500");
     assert_eq!(c_nfev, rust_result.nfev, "nfev mismatch at maxfeval=500");
 }
 
@@ -309,12 +309,12 @@ fn test_sphere_original_comparison_3d() {
 
     for i in 0..3 {
         assert_eq!(
-            c_result.x[i], rust_result.x[i],
+            c_result.x[i].to_bits(), rust_result.x[i].to_bits(),
             "x[{}] mismatch: C={:.15e}, Rust={:.15e}",
             i, c_result.x[i], rust_result.x[i]
         );
     }
-    assert_eq!(c_result.minf, rust_result.fun, "minf mismatch for 3D");
+    assert_eq!(c_result.minf.to_bits(), rust_result.fun.to_bits(), "minf mismatch for 3D");
     assert_eq!(c_nfev, rust_result.nfev, "nfev mismatch for 3D");
 }
 
@@ -367,9 +367,9 @@ fn test_sphere_original_parallel_false_exact() {
              rust_result.nit, rust_result.return_code);
 
     // Exact equality — not approximate
-    assert_eq!(c_result.x[0], rust_result.x[0], "x[0] not bit-identical");
-    assert_eq!(c_result.x[1], rust_result.x[1], "x[1] not bit-identical");
-    assert_eq!(c_result.minf, rust_result.fun, "minf not bit-identical");
+    assert_eq!(c_result.x[0].to_bits(), rust_result.x[0].to_bits(), "x[0] not bit-identical");
+    assert_eq!(c_result.x[1].to_bits(), rust_result.x[1].to_bits(), "x[1] not bit-identical");
+    assert_eq!(c_result.minf.to_bits(), rust_result.fun.to_bits(), "minf not bit-identical");
     assert_eq!(c_nfev, rust_result.nfev, "nfev not identical");
 }
 
@@ -417,8 +417,8 @@ fn test_sphere_original_asymmetric_bounds() {
     println!("C:    x=[{:.15e}, {:.15e}], minf={:.15e}, nfev={}", c_result.x[0], c_result.x[1], c_result.minf, c_nfev);
     println!("Rust: x=[{:.15e}, {:.15e}], minf={:.15e}, nfev={}", rust_result.x[0], rust_result.x[1], rust_result.fun, rust_result.nfev);
 
-    assert_eq!(c_result.x[0], rust_result.x[0], "x[0] mismatch (asymmetric)");
-    assert_eq!(c_result.x[1], rust_result.x[1], "x[1] mismatch (asymmetric)");
-    assert_eq!(c_result.minf, rust_result.fun, "minf mismatch (asymmetric)");
+    assert_eq!(c_result.x[0].to_bits(), rust_result.x[0].to_bits(), "x[0] mismatch (asymmetric)");
+    assert_eq!(c_result.x[1].to_bits(), rust_result.x[1].to_bits(), "x[1] mismatch (asymmetric)");
+    assert_eq!(c_result.minf.to_bits(), rust_result.fun.to_bits(), "minf mismatch (asymmetric)");
     assert_eq!(c_nfev, rust_result.nfev, "nfev mismatch (asymmetric)");
 }

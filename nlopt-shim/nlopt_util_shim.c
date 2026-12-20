@@ -1,44 +1,9 @@
-/* Minimal utility functions needed by NLOPT DIRECT code.
-   Base stopping/utility functions are provided by stop.c.
-   This shim provides nlopt_seconds() (which stop.c calls but does not define)
-   and additional helper functions for comparison testing. */
+/* Helper functions for comparison testing of NLOPT DIRECT code.
+   nlopt_seconds() and nlopt_iurand() are NLOPT's own timer.c and mt19937ar.c,
+   compiled by build.rs. This shim provides the thirds/levels/hull/diameter helpers. */
 
 #include <math.h>
 #include <float.h>
-
-#ifdef __APPLE__
-#include <sys/time.h>
-#elif defined(HAVE_GETTIMEOFDAY) || defined(HAVE_SYS_TIME_H)
-#include <sys/time.h>
-#else
-#include <time.h>
-#endif
-
-double nlopt_seconds(void)
-{
-    static _Thread_local int start_inited = 0;
-#if defined(__APPLE__) || defined(HAVE_GETTIMEOFDAY)
-    static _Thread_local struct timeval start;
-    struct timeval tv;
-    if (!start_inited) {
-        start_inited = 1;
-        gettimeofday(&start, NULL);
-    }
-    gettimeofday(&tv, NULL);
-    return (tv.tv_sec - start.tv_sec) + 1.e-6 * (tv.tv_usec - start.tv_usec);
-#else
-    return (double)time(NULL);
-#endif
-}
-
-/* Stub for nlopt_iurand — used by cdirect.c for randomized variants only.
-   For which_alg=0 and which_alg=13 this is never reached; provide a
-   deterministic implementation for safety. */
-#include <stdlib.h>
-int nlopt_iurand(int n)
-{
-    return n > 0 ? (rand() % n) : 0;
-}
 
 /* ─── Thirds/levels precomputation helpers for comparison testing ───
    These extract the exact loops from direct_dirinit_() in DIRsubrout.c
@@ -56,160 +21,56 @@ void nlopt_shim_precompute_thirds(double *thirds, int maxdeep)
     thirds[0] = 1.0;
 }
 
-/* ─── cdirect rect_diameter / convex_hull shims for comparison testing ───
-   These replicate the exact algorithms from cdirect.c (SGJ re-implementation)
-   so tests can compare NLOPT C output with Rust CDirect without compiling
-   the full cdirect.c + redblack tree infrastructure. */
+/* ─── cdirect rect_diameter / convex_hull test entry points ───
+   These call the REAL static functions of cdirect.c: the file is #included into this
+   translation unit (its extern symbols renamed so they do not clash with the copy that
+   build.rs compiles separately), so the hull and diameter code under test is NLOPT's own
+   source, quirks included, not a transcription of it. */
 
-/* Matches rect_diameter() in cdirect.c lines 94–112.
-   Rounds to float precision (performance hack for convex_hull grouping). */
+#define cdirect_hyperrect_compare shim_cdirect_hyperrect_compare
+#define cdirect_unscaled shim_cdirect_unscaled
+#define cdirect_uf shim_cdirect_uf
+#define cdirect shim_cdirect
+#include "cdirect.c"
+
+/* rect_diameter() of cdirect.c (rounds to float precision). */
 double nlopt_shim_rect_diameter(int n, const double *w, int which_diam)
 {
-    int i;
-    if (which_diam == 0) {
-        /* Jones measure: Euclidean distance from center to vertex */
-        double sum = 0;
-        for (i = 0; i < n; ++i)
-            sum += w[i] * w[i];
-        return ((float)(sqrt(sum) * 0.5));
-    } else {
-        /* Gablonsky measure: half-width of longest side */
-        double maxw = 0;
-        for (i = 0; i < n; ++i)
-            if (w[i] > maxw)
-                maxw = w[i];
-        return ((float)(maxw * 0.5));
-    }
+    params p;
+    p.which_diam = which_diam;
+    return rect_diameter(n, w, &p);
 }
 
-/* Matches convex_hull() in cdirect.c lines 261–378.
-   Input: npts entries sorted by (diameter, f_value, age) in lexicographic order.
-   diameters[i], f_values[i]: the (d, f) coordinates for each point.
+/* convex_hull() of cdirect.c.
+   Input: npts entries sorted by (diameter, f_value) lexicographically, ties in index order
+   (index = age). diameters[i], f_values[i]: the (d, f) coordinates of entry i.
    hull_indices[]: output indices of hull points (allocated by caller, size >= npts).
-   allow_dups: if nonzero, include duplicate points at (xmin,yminmin) and (xmax,ymaxmin).
-   Returns: number of hull points written to hull_indices. */
+   allow_dups: nonzero to include duplicate points at (xmin,yminmin), (xmax,ymaxmin) and
+   equal points along the way (Jones DIRECT); zero for DIRECT-L.
+   Returns the number of hull points. */
 int nlopt_shim_convex_hull(int npts, const double *diameters, const double *f_values,
                            int *hull_indices, int allow_dups)
 {
-    int nhull = 0;
-    int i, start_idx, nmax_start;
-    double xmin, xmax, yminmin, ymaxmin, minslope;
+    rb_tree t;
+    double *rects, **hull;
+    int i, nhull;
 
     if (npts <= 0) return 0;
-
-    xmin = diameters[0];
-    yminmin = f_values[0];
-    xmax = diameters[npts - 1];
-
-    /* Include initial points at (xmin, yminmin) */
-    if (allow_dups) {
-        for (i = 0; i < npts; ++i) {
-            if (diameters[i] == xmin && f_values[i] == yminmin)
-                hull_indices[nhull++] = i;
-            else
-                break;
-        }
-    } else {
-        hull_indices[nhull++] = 0;
-    }
-
-    if (xmin == xmax) return nhull;
-
-    /* Find ymaxmin: minimum f among entries with d == xmax */
-    ymaxmin = HUGE_VAL;
-    nmax_start = npts;
+    rects = (double *) malloc(sizeof(double) * 3 * (size_t) npts);
+    hull = (double **) malloc(sizeof(double *) * ((size_t) npts + 1));
+    nlopt_rb_tree_init(&t, shim_cdirect_hyperrect_compare);
     for (i = 0; i < npts; ++i) {
-        if (diameters[i] == xmax) {
-            if (nmax_start == npts) nmax_start = i;
-            if (f_values[i] < ymaxmin)
-                ymaxmin = f_values[i];
-        }
+        rects[3 * i] = diameters[i];
+        rects[3 * i + 1] = f_values[i];
+        rects[3 * i + 2] = i; /* age: keeps equal (d, f) points in input order */
+        nlopt_rb_tree_insert(&t, rects + 3 * i);
     }
-
-    minslope = (ymaxmin - yminmin) / (xmax - xmin);
-
-    /* Skip entries with d == xmin */
-    start_idx = 0;
-    for (i = 0; i < npts; ++i) {
-        if (diameters[i] != xmin) {
-            start_idx = i;
-            break;
-        }
-    }
-
-    /* Process entries between xmin and xmax */
-    for (i = start_idx; i < nmax_start; ++i) {
-        double x = diameters[i];
-        double y = f_values[i];
-
-        /* Skip if above the line from (xmin,yminmin) to (xmax,ymaxmin) */
-        if (y > yminmin + (x - xmin) * minslope)
-            continue;
-
-        /* Performance hack: skip vertical lines (same diameter) */
-        if (nhull > 0 && x == diameters[hull_indices[nhull - 1]]) {
-            if (y > f_values[hull_indices[nhull - 1]]) {
-                /* Skip to next diameter value */
-                double cur_d = x;
-                while (i < nmax_start && diameters[i] == cur_d)
-                    ++i;
-                --i; /* compensate for loop increment */
-                continue;
-            } else {
-                /* Equal y or lower y at same diameter */
-                if (allow_dups) {
-                    hull_indices[nhull++] = i;
-                    continue;
-                }
-                /* If equal y and not allow_dups, fall through to hull update */
-            }
-        }
-
-        /* Remove points until we make a "left turn" to point i */
-        while (nhull > 1) {
-            double t1_d = diameters[hull_indices[nhull - 1]];
-            double t1_f = f_values[hull_indices[nhull - 1]];
-            double t2_d, t2_f;
-            int it2 = nhull - 2;
-
-            /* Look backwards for a different point */
-            while (it2 >= 0) {
-                t2_d = diameters[hull_indices[it2]];
-                t2_f = f_values[hull_indices[it2]];
-                if (t2_d != t1_d || t2_f != t1_f)
-                    break;
-                --it2;
-            }
-            if (it2 < 0) break;
-            t2_d = diameters[hull_indices[it2]];
-            t2_f = f_values[hull_indices[it2]];
-
-            /* Cross product (t1-t2) × (k-t2) >= 0 means left turn or straight */
-            if ((t1_d - t2_d) * (y - t2_f) - (t1_f - t2_f) * (x - t2_d) >= 0)
-                break;
-            --nhull;
-        }
-        hull_indices[nhull++] = i;
-    }
-
-    /* Add points at (xmax, ymaxmin) */
-    if (allow_dups) {
-        for (i = nmax_start; i < npts; ++i) {
-            if (diameters[i] == xmax && f_values[i] == ymaxmin)
-                hull_indices[nhull++] = i;
-            else if (diameters[i] != xmax)
-                break;
-        }
-    } else {
-        /* Find entry with min f at xmax */
-        for (i = nmax_start; i < npts; ++i) {
-            if (diameters[i] == xmax && f_values[i] == ymaxmin) {
-                hull_indices[nhull++] = i;
-                break;
-            }
-        }
-    }
-
+    nhull = convex_hull(&t, hull, allow_dups);
+    for (i = 0; i < nhull; ++i)
+        hull_indices[i] = (int) ((hull[i] - rects) / 3);
+    nlopt_rb_tree_destroy(&t);
+    free(hull);
+    free(rects);
     return nhull;
 }
 

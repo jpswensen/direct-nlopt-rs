@@ -36,6 +36,11 @@ fn rastrigin(x: &[f64]) -> f64 {
     sum
 }
 
+/// Shifted sphere: f(x) = sum((x_i - 0.3)^2)
+fn sphere_shift(x: &[f64]) -> f64 {
+    x.iter().map(|xi| (xi - 0.3) * (xi - 0.3)).sum()
+}
+
 /// Expensive sphere: adds artificial computation per evaluation to simulate
 /// a costly objective function.
 fn expensive_sphere(x: &[f64]) -> f64 {
@@ -81,7 +86,7 @@ fn expensive_rastrigin(x: &[f64]) -> f64 {
     result + extra_work * 1e-20
 }
 
-// ── Standard test function benchmarks (matching nlopt_bench.c) ──
+// ── Standard test function benchmarks ──
 
 fn bench_sphere(c: &mut Criterion) {
     let mut group = c.benchmark_group("sphere");
@@ -470,6 +475,51 @@ fn bench_expensive_rastrigin(c: &mut Criterion) {
     group.finish();
 }
 
+// ── Algorithm overhead: cheap objectives, all main variants, small budgets ──
+//
+// Cheap objectives make algorithm bookkeeping dominate the measurement. Unscaled variants are
+// excluded: they have no C reference counterpart to compare against.
+
+fn bench_algorithm_overhead(c: &mut Criterion) {
+    let mut group = c.benchmark_group("algorithm_overhead");
+    group.sample_size(10);
+
+    let algorithms = [
+        ("Original", DirectAlgorithm::Original),
+        ("LocallyBiased", DirectAlgorithm::LocallyBiased),
+        ("Randomized", DirectAlgorithm::Randomized),
+        ("GablonskyOriginal", DirectAlgorithm::GablonskyOriginal),
+        ("GablonskyLocallyBiased", DirectAlgorithm::GablonskyLocallyBiased),
+    ];
+    let objectives: [(&str, fn(&[f64]) -> f64); 2] =
+        [("sphere", sphere), ("sphere_shift", sphere_shift)];
+
+    for &dim in &[2, 10] {
+        let bounds = vec![(-5.0, 5.0); dim];
+        for &max_feval in &[5000, 50000] {
+            for &(algo_name, algo) in &algorithms {
+                for &(func_name, f) in &objectives {
+                    group.bench_function(
+                        format!("{algo_name}/{func_name}/d{dim}/feval{max_feval}"),
+                        |b| {
+                            b.iter(|| {
+                                DirectBuilder::new(f, bounds.clone())
+                                    .algorithm(algo)
+                                    .max_feval(max_feval)
+                                    .parallel(false)
+                                    .minimize()
+                                    .unwrap()
+                            })
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_sphere,
@@ -478,6 +528,7 @@ criterion_group!(
     bench_parallel_threshold_cheap,
     bench_parallel_threshold_expensive,
     bench_expensive_rosenbrock,
-    bench_expensive_rastrigin
+    bench_expensive_rastrigin,
+    bench_algorithm_overhead
 );
 criterion_main!(benches);

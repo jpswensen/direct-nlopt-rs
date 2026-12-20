@@ -63,7 +63,7 @@ fn test_ffi_sphere_gablonsky_2d() {
         let mut minf = f64::MAX;
 
         let ret = direct_nlopt_optimize(
-            sphere_c,
+            Some(sphere_c),
             ptr::null_mut(),
             2,
             lb.as_ptr(),
@@ -78,11 +78,11 @@ fn test_ffi_sphere_gablonsky_2d() {
             0.0,
             0.0,
             -1.0,
-            ptr::null(),
+            ptr::null_mut(),
             DIRECT_UNKNOWN_FGLOBAL,
             0.0,
             ptr::null_mut(),
-            DirectAlgorithmC::Gablonsky,
+            DirectAlgorithmC::Gablonsky as c_int,
         );
 
         assert!(ret > 0, "expected success, got ret={}", ret);
@@ -101,7 +101,7 @@ fn test_ffi_sphere_original_2d() {
         let mut minf = f64::MAX;
 
         let ret = direct_nlopt_optimize(
-            sphere_c,
+            Some(sphere_c),
             ptr::null_mut(),
             2,
             lb.as_ptr(),
@@ -116,11 +116,11 @@ fn test_ffi_sphere_original_2d() {
             0.0,
             0.0,
             -1.0,
-            ptr::null(),
+            ptr::null_mut(),
             DIRECT_UNKNOWN_FGLOBAL,
             0.0,
             ptr::null_mut(),
-            DirectAlgorithmC::Original,
+            DirectAlgorithmC::Original as c_int,
         );
 
         assert!(ret > 0, "expected success, got ret={}", ret);
@@ -137,7 +137,7 @@ fn test_ffi_rosenbrock_2d() {
         let mut minf = f64::MAX;
 
         let ret = direct_nlopt_optimize(
-            rosenbrock_c,
+            Some(rosenbrock_c),
             ptr::null_mut(),
             2,
             lb.as_ptr(),
@@ -152,11 +152,11 @@ fn test_ffi_rosenbrock_2d() {
             0.0,
             0.0,
             -1.0,
-            ptr::null(),
+            ptr::null_mut(),
             DIRECT_UNKNOWN_FGLOBAL,
             0.0,
             ptr::null_mut(),
-            DirectAlgorithmC::Gablonsky,
+            DirectAlgorithmC::Gablonsky as c_int,
         );
 
         assert!(ret > 0, "expected success, got ret={}", ret);
@@ -173,7 +173,7 @@ fn test_ffi_optimize_full_returns_stats() {
         let mut minf = f64::MAX;
 
         let result = direct_nlopt_optimize_full(
-            sphere_c,
+            Some(sphere_c),
             ptr::null_mut(),
             2,
             lb.as_ptr(),
@@ -182,14 +182,16 @@ fn test_ffi_optimize_full_returns_stats() {
             &mut minf,
             500,
             0,
+            0.0,
+            0.0,
             1e-4,
             0.0,
             0.0,
             -1.0,
-            ptr::null(),
+            ptr::null_mut(),
             DIRECT_UNKNOWN_FGLOBAL,
             0.0,
-            DirectAlgorithmC::Gablonsky,
+            DirectAlgorithmC::Gablonsky as c_int,
         );
 
         assert!(result.return_code > 0, "return_code={}", result.return_code);
@@ -209,7 +211,7 @@ fn test_ffi_user_data_passthrough() {
         let mut counter: i32 = 0;
 
         let ret = direct_nlopt_optimize(
-            counting_sphere_c,
+            Some(counting_sphere_c),
             &mut counter as *mut i32 as *mut c_void,
             2,
             lb.as_ptr(),
@@ -224,11 +226,11 @@ fn test_ffi_user_data_passthrough() {
             0.0,
             0.0,
             -1.0,
-            ptr::null(),
+            ptr::null_mut(),
             DIRECT_UNKNOWN_FGLOBAL,
             0.0,
             ptr::null_mut(),
-            DirectAlgorithmC::Gablonsky,
+            DirectAlgorithmC::Gablonsky as c_int,
         );
 
         assert!(ret > 0, "expected success, got ret={}", ret);
@@ -252,7 +254,7 @@ fn test_ffi_5d_sphere() {
         let mut minf = f64::MAX;
 
         let ret = direct_nlopt_optimize(
-            sphere_c,
+            Some(sphere_c),
             ptr::null_mut(),
             5,
             lb.as_ptr(),
@@ -267,11 +269,11 @@ fn test_ffi_5d_sphere() {
             0.0,
             0.0,
             -1.0,
-            ptr::null(),
+            ptr::null_mut(),
             DIRECT_UNKNOWN_FGLOBAL,
             0.0,
             ptr::null_mut(),
-            DirectAlgorithmC::Gablonsky,
+            DirectAlgorithmC::Gablonsky as c_int,
         );
 
         assert!(ret > 0, "expected success, got ret={}", ret);
@@ -288,7 +290,7 @@ fn test_ffi_invalid_dim_zero() {
         let mut minf = f64::MAX;
 
         let ret = direct_nlopt_optimize(
-            sphere_c,
+            Some(sphere_c),
             ptr::null_mut(),
             0,
             lb.as_ptr(),
@@ -303,11 +305,11 @@ fn test_ffi_invalid_dim_zero() {
             0.0,
             0.0,
             -1.0,
-            ptr::null(),
+            ptr::null_mut(),
             DIRECT_UNKNOWN_FGLOBAL,
             0.0,
             ptr::null_mut(),
-            DirectAlgorithmC::Gablonsky,
+            DirectAlgorithmC::Gablonsky as c_int,
         );
 
         assert!(ret < 0, "expected error for dim=0, got ret={}", ret);
@@ -337,7 +339,7 @@ fn test_ffi_matches_rust_api_sphere() {
         let mut minf = f64::MAX;
 
         let result = direct_nlopt_optimize_full(
-            sphere_c,
+            Some(sphere_c),
             ptr::null_mut(),
             2,
             lb.as_ptr(),
@@ -346,14 +348,16 @@ fn test_ffi_matches_rust_api_sphere() {
             &mut minf,
             500,
             0,
+            0.0,
+            0.0,
             1e-4,
             0.0,
             0.0,
             -1.0,
-            ptr::null(),
+            ptr::null_mut(),
             DIRECT_UNKNOWN_FGLOBAL,
             0.0,
-            DirectAlgorithmC::Gablonsky,
+            DirectAlgorithmC::Gablonsky as c_int,
         );
 
         assert!(result.return_code > 0);
@@ -455,7 +459,7 @@ mod nlopt_compare {
             let mut rs_minf = f64::MAX;
 
             let rs_ret = direct_nlopt_optimize(
-                sphere_c,
+                Some(sphere_c),
                 ptr::null_mut(),
                 2,
                 lb.as_ptr(),
@@ -470,11 +474,11 @@ mod nlopt_compare {
                 0.0,
                 0.0,
                 -1.0,
-                ptr::null(),
+                ptr::null_mut(),
                 DIRECT_UNKNOWN_FGLOBAL,
                 0.0,
                 ptr::null_mut(),
-                DirectAlgorithmC::Gablonsky,
+                DirectAlgorithmC::Gablonsky as c_int,
             );
 
             assert_eq!(c_ret, rs_ret, "return codes differ: C={} Rust={}", c_ret, rs_ret);
@@ -519,7 +523,7 @@ mod nlopt_compare {
             let mut rs_minf = f64::MAX;
 
             let rs_ret = direct_nlopt_optimize(
-                sphere_c,
+                Some(sphere_c),
                 ptr::null_mut(),
                 2,
                 lb.as_ptr(),
@@ -534,11 +538,11 @@ mod nlopt_compare {
                 0.0,
                 0.0,
                 -1.0,
-                ptr::null(),
+                ptr::null_mut(),
                 DIRECT_UNKNOWN_FGLOBAL,
                 0.0,
                 ptr::null_mut(),
-                DirectAlgorithmC::Original,
+                DirectAlgorithmC::Original as c_int,
             );
 
             assert_eq!(c_ret, rs_ret, "return codes differ: C={} Rust={}", c_ret, rs_ret);

@@ -16,17 +16,131 @@
 //! | `Direct::sample_points()`       | `direct_dirsamplepoints_()`   | DIRsubrout.c     |
 //! | `Direct::evaluate_sample_points()` | `direct_dirsamplef_()`     | DIRserial.c      |
 //! | `Direct::divide_rectangle()`    | `direct_dirdivide_()`         | DIRsubrout.c     |
+//! | `Direct::minimize()`            | `direct_direct_()`            | DIRect.c         |
+//!
+//! # Fidelity contract (serial path)
+//!
+//! With `parallel == false` the sequence of points passed to the objective, the return code,
+//! the returned `x`/`minf` bits and `nfev` equal NLopt's `direct_optimize()`:
+//!
+//! * C's budget rules are followed literally: `max_feval == 0` means C's default budget
+//!   (`MAXFUNC - 1000 = 100000`), `max_iter == 0` means `MAXFUNC / 5`, and the capacities are
+//!   `MAXFUNC = maxf + 1000 + maxf/2` slots, `MAXDEEP = maxt + 1000` when `max_iter` is set.
+//! * C's error exits are reported as results, not `Err`: `-4` (`SamplePointsFailed`, rectangle
+//!   storage exhausted), `-6` (`CapacityExceeded`, depth arrays or `MAXDIV` exhausted). Those
+//!   that skip C's final `x` computation (`goto cleanup`) return C's scratch buffer: the
+//!   normalised coordinates of the last point handed to the objective after `dirinfcn_`'s
+//!   `x = (x + c2) * c1; ...; x = x / c1 - c2` round trip.
+//! * `nfev` is C's `numfunc`: batches of a rectangle whose sampling is aborted by `force_stop`
+//!   or `max_time` are not counted (the objective is still only called for non-skipped points).
+//! * `force_stop` and `max_time` are polled exactly where C polls them.
+//!
+//! # Engines
+//!
+//! `DirectOptions::engine` selects how the per-depth rectangle lists are maintained
+//! ([`crate::storage::ListIndexKind`]): `Reference` is the literal C walk, `Fast` a positional
+//! index with identical results (same evaluation sequence, same `x`/`minf`/`nfev`/return code).
+//! The choice is made at the start of every run; parallel evaluation uses the same storage.
+//!
+//! Where C reads or writes out of bounds (undefined behaviour) this code stops with
+//! `CapacityExceeded` instead of panicking. Where C reads uninitialised memory
+//! (`minpos` after a force stop on the very first evaluation) the documented choice is the
+//! centre point.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use std::time::Instant;
 
 use rayon::prelude::*;
 
-use crate::error::{DirectError, Result};
-use crate::storage::RectangleStorage;
-use crate::types::{Bounds, CallbackFn, DirectOptions, ObjectiveFn, DIRECT_UNKNOWN_FGLOBAL};
+use crate::error::{DirectError, DirectReturnCode, Result};
+use crate::storage::{c_capacities, c_max, c_min, ListIndexKind, PotentiallyOptimal, RectangleStorage};
+use crate::types::{Bounds, CallbackFn, DirectOptions, DirectResult, Engine, ObjectiveFn, DIRECT_UNKNOWN_FGLOBAL};
 #[cfg(feature = "trace")]
 use crate::trace_write;
+
+/// Seconds on a process-wide monotonic clock whose origin is the first call
+/// (the analogue of NLopt's `nlopt_seconds()`). The C `start`/`maxtime` arguments of
+/// `direct_optimize` are expressed on such a clock; the FFI exports this one.
+pub fn seconds() -> f64 {
+    static ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
+    ORIGIN.elapsed().as_secs_f64()
+}
+
+/// How a run ended and whether C computes `x` from `minpos` (`L100`) or leaves its scratch
+/// buffer (`goto cleanup`).
+#[derive(Debug, Clone, Copy)]
+struct Exit {
+    code: DirectReturnCode,
+    scratch_x: bool,
+}
+
+impl Exit {
+    fn l100(code: DirectReturnCode) -> Self {
+        Exit { code, scratch_x: false }
+    }
+    fn cleanup(code: DirectReturnCode) -> Self {
+        Exit { code, scratch_x: true }
+    }
+}
+
+/// Outcome of one objective evaluation of a sample point, before it is applied to storage.
+#[derive(Debug, Clone, Copy)]
+struct PointResult {
+    /// Objective value (`f64::MAX` for an infeasible point); unused when `!evaluated`.
+    f: f64,
+    /// `dirsamplef_`'s `kret`: 0 feasible, 1 infeasible, -1 stop requested.
+    kret: i32,
+    /// Whether the objective was called (`false`: skipped because a stop was requested).
+    evaluated: bool,
+}
+
+/// What an evaluation needs, borrowed from the optimizer so that rayon workers can share it.
+struct Evaluator<'a> {
+    func: &'a ObjectiveFn,
+    force_stop: &'a AtomicBool,
+    probe: Option<&'a (dyn Fn() -> bool + Send + Sync)>,
+    xs1: &'a [f64],
+    xs2: &'a [f64],
+}
+
+impl Evaluator<'_> {
+    #[inline]
+    fn stopped(&self) -> bool {
+        self.force_stop.load(Ordering::Relaxed) || self.probe.is_some_and(|p| p())
+    }
+
+    /// One point with the stop handling of the C loop (DIRserial.c lines 74-133): skipped if a
+    /// stop was requested before the call; `kret = -1` if one is seen afterwards. A skipped
+    /// point carries no value: the caller applies it with the `fmax` current at that moment.
+    #[inline]
+    fn eval(&self, x_norm: &[f64], x_actual: &mut [f64]) -> PointResult {
+        if self.stopped() {
+            return PointResult { f: 0.0, kret: -1, evaluated: false };
+        }
+        for i in 0..x_norm.len() {
+            x_actual[i] = (x_norm[i] + self.xs2[i]) * self.xs1[i];
+        }
+        let f = (self.func)(x_actual);
+        let (f, kret) = if f.is_finite() { (f, 0) } else { (f64::MAX, 1) };
+        PointResult { f, kret: if self.stopped() { -1 } else { kret }, evaluated: true }
+    }
+}
+
+/// Reusable buffers of one [`Direct`].
+#[derive(Default)]
+struct Scratch {
+    /// 1-based longest dimensions of the rectangle being divided.
+    dims: Vec<usize>,
+    /// `divide_rectangle`: `(w, dimension, positive child)` per divided dimension.
+    dim_info: Vec<(f64, usize, usize)>,
+    /// Actual-space coordinates of the point being evaluated (serial path).
+    x_actual: Vec<f64>,
+    /// Parallel paths: normalised coordinates of the points to evaluate, back to back.
+    points: Vec<f64>,
+    /// Parallel paths: their results.
+    results: Vec<PointResult>,
+}
 
 /// Core DIRECT optimizer state for the Gablonsky Fortran→C translation path.
 ///
@@ -34,7 +148,7 @@ use crate::trace_write;
 /// rectangle storage for the DIRECT algorithm.
 pub struct Direct {
     /// Objective function: takes &[f64] (actual coordinates), returns f64.
-    /// Returns f64::NAN or f64::INFINITY for infeasible points.
+    /// A non-finite return value (NaN, `+inf`, `-inf`) marks the point infeasible.
     func: Arc<ObjectiveFn>,
 
     /// Number of dimensions.
@@ -63,7 +177,7 @@ pub struct Direct {
     /// ```
     pub xs2: Vec<f64>,
 
-    /// Optimizer options.
+    /// Optimizer options. Never modified by a run.
     pub options: DirectOptions,
 
     /// Epsilon for potentially-optimal test (may be modified by Jones' update formula).
@@ -78,6 +192,14 @@ pub struct Direct {
     pub ieps_change: i32,
 
     /// Rectangle storage.
+    ///
+    /// The storage of a run holds only the rectangle slots the run has used (its *materialised*
+    /// prefix), not all `MAXFUNC + 1` of C's arrays. The slot accessors
+    /// ([`f_val`](RectangleStorage::f_val), [`f_flag`](RectangleStorage::f_flag),
+    /// [`center`](RectangleStorage::center), [`center_slice`](RectangleStorage::center_slice),
+    /// [`length`](RectangleStorage::length), ...) read a slot that was never used as the zero it
+    /// would hold. Indexing the `centers`, `f_values`, `lengths` or `point` vectors directly
+    /// past that prefix panics; use the accessors for slots the run may not have reached.
     pub storage: RectangleStorage,
 
     /// Current minimum feasible function value.
@@ -104,7 +226,8 @@ pub struct Direct {
     /// Matches NLOPT's `actmaxdeep` in DIRect.c.
     pub actmaxdeep: i32,
 
-    /// Total function evaluations.
+    /// Function evaluation count in the sense of C's `numfunc` (see the module docs).
+    /// During a run, `evaluate_sample_points` adds the objective calls it performs.
     pub nfev: usize,
 
     /// Total iterations.
@@ -112,8 +235,31 @@ pub struct Direct {
 
     /// Force-stop flag: when set to true, subsequent evaluations are skipped.
     /// Matches NLOPT's `force_stop` pointer in `direct_dirsamplef_()`.
-    /// Thread-safe for use in parallel evaluation.
+    /// Thread-safe for use in parallel evaluation. Cleared at the start of every `minimize`.
     pub force_stop: Arc<AtomicBool>,
+
+    /// Additional external stop probe, polled wherever C polls `*force_stop` (used by the C FFI
+    /// to watch the caller's `int *force_stop`). A run stops when either this returns `true`
+    /// or [`force_stop`](Self::force_stop) is set.
+    pub stop_probe: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+
+    /// Start of the `max_time` budget on the [`seconds`] clock (C: the `start` argument of
+    /// `direct_optimize`). `None` = the moment `minimize` is entered.
+    pub start_seconds: Option<f64>,
+
+    /// Objective calls actually made in the current run (differs from `nfev` only on aborted
+    /// batches, where `nfev` follows C's `numfunc`).
+    pub evals: u64,
+
+    /// Slot whose centre was last copied into C's scratch `x` buffer, and whether the objective
+    /// was called on it (then `x` went through the `dirinfcn_` round trip).
+    last_x_slot: usize,
+    last_x_evaluated: bool,
+    /// Resolved `max_time` origin of the current run.
+    run_start: f64,
+
+    /// Buffers reused across divisions and evaluations (nothing is allocated per division).
+    scratch: Scratch,
 
     /// Optional trace writer for step-by-step algorithm comparison.
     /// Only active when the `trace` feature is enabled.
@@ -141,9 +287,23 @@ impl Direct {
     /// * `options` - Optimizer configuration
     ///
     /// # Errors
-    /// Returns `DirectError::InvalidBounds` if any lower bound >= upper bound.
+    /// * `DirectError::InvalidBounds` if any lower bound >= upper bound (C: `-1`).
+    /// * `DirectError::MaxFevalTooBig` if `max_feval` / `max_iter` overflow C's `int` capacities.
+    /// * `DirectError::OutOfMemory` if the storage cannot be allocated (C: `-100`).
     pub fn new(
         func: impl Fn(&[f64]) -> f64 + Send + Sync + 'static,
+        bounds: &Bounds,
+        options: DirectOptions,
+    ) -> Result<Self> {
+        Self::with_objective(Arc::new(func), bounds, options)
+    }
+
+    /// [`new`](Self::new) for an objective that is already behind a pointer. The public builder
+    /// holds `Box<ObjectiveFn>`; `Arc::from(box)` moves the closure into the `Arc` allocation, so
+    /// a call costs one vtable hop instead of the two that `Arc::new(box)` (an `Arc<Box<dyn Fn>>`)
+    /// would.
+    pub(crate) fn with_objective(
+        func: Arc<ObjectiveFn>,
         bounds: &Bounds,
         options: DirectOptions,
     ) -> Result<Self> {
@@ -169,11 +329,10 @@ impl Direct {
             upper.push(u);
         }
 
-        // Create storage
-        let storage = RectangleStorage::new(dim, options.max_feval, 0);
+        let storage = Self::alloc_storage(dim, &options)?;
 
         Ok(Self {
-            func: Arc::new(func),
+            func,
             dim,
             lower,
             upper,
@@ -193,9 +352,25 @@ impl Direct {
             nfev: 0,
             nit: 0,
             force_stop: Arc::new(AtomicBool::new(false)),
+            stop_probe: None,
+            start_seconds: None,
+            evals: 0,
+            last_x_slot: 0,
+            last_x_evaluated: false,
+            run_start: 0.0,
+            scratch: Scratch::default(),
             #[cfg(feature = "trace")]
             tracer: None,
         })
+    }
+
+    /// Allocate storage with C's capacities for `options` (`MAXFUNC`, `MAXDEEP`).
+    fn alloc_storage(dim: usize, options: &DirectOptions) -> Result<RectangleStorage> {
+        if c_capacities(options.max_feval, options.max_iter).is_none() {
+            return Err(DirectError::MaxFevalTooBig(options.max_feval));
+        }
+        RectangleStorage::try_new_lazy(dim, options.max_feval, options.max_iter)
+            .ok_or(DirectError::OutOfMemory)
     }
 
     /// Attach a trace writer for step-by-step algorithm comparison.
@@ -210,7 +385,9 @@ impl Direct {
     /// Handles:
     /// - Bound validation (u > l for all dimensions)
     /// - Epsilon sign handling: negative eps → Jones update formula
-    /// - Memory size checks (maxf + 20 > maxfunc)
+    /// - Capacity check (C: `maxf + 20 > maxfunc`, which only fails on `int` overflow) and, if
+    ///   `options.max_feval` / `options.max_iter` changed since `new()`, re-sizing of the storage
+    ///   to C's capacities.
     ///
     /// # NLOPT C Correspondence
     ///
@@ -253,16 +430,20 @@ impl Direct {
         }
         self.eps = eps;
 
-        // Check maxfeval fits in storage (matching DIRsubrout.c line 1538)
-        let maxf = self.options.max_feval;
-        if maxf > 0 && maxf + 20 > self.storage.maxfunc {
-            return Err(DirectError::MaxFevalTooBig(maxf));
+        // Capacities (C: maxf + 20 > MAXFUNC => -2; only reachable through int overflow)
+        match c_capacities(self.options.max_feval, self.options.max_iter) {
+            None => return Err(DirectError::MaxFevalTooBig(self.options.max_feval)),
+            Some((maxfunc, maxdeep)) => {
+                if self.storage.maxfunc != maxfunc || self.storage.maxdeep != maxdeep {
+                    self.storage = Self::alloc_storage(self.dim, &self.options)?;
+                }
+            }
         }
 
         Ok(())
     }
 
-    /// Convert normalized coordinates [0,1]^n to actual coordinates.
+    /// Convert normalized coordinates `[0,1]^n` to actual coordinates.
     ///
     /// Matches the unscaling step in `direct_dirinfcn_()` (DIRsubrout.c lines 1071-1074):
     /// ```c
@@ -280,12 +461,17 @@ impl Direct {
     pub fn to_actual(&self, x_norm: &[f64], x_actual: &mut [f64]) {
         debug_assert_eq!(x_norm.len(), self.dim);
         debug_assert_eq!(x_actual.len(), self.dim);
-        for i in 0..self.dim {
-            x_actual[i] = (x_norm[i] + self.xs2[i]) * self.xs1[i];
+        // Four slices of the same length: the per-element bounds checks go away and the loop
+        // vectorises (the elementwise operations are those of C's loop, in the same order).
+        let n = self.dim;
+        let (xs1, xs2) = (&self.xs1[..n], &self.xs2[..n]);
+        let (x_norm, x_actual) = (&x_norm[..n], &mut x_actual[..n]);
+        for i in 0..n {
+            x_actual[i] = (x_norm[i] + xs2[i]) * xs1[i];
         }
     }
 
-    /// Convert actual coordinates to normalized coordinates [0,1]^n.
+    /// Convert actual coordinates to normalized coordinates `[0,1]^n`.
     ///
     /// Matches the rescaling step in `direct_dirinfcn_()` (DIRsubrout.c lines 1084-1087):
     /// ```c
@@ -312,7 +498,7 @@ impl Direct {
     /// 3. Handle infeasible points (NaN/Inf → flag as infeasible)
     ///
     /// # Arguments
-    /// * `x_norm` - Point in normalized [0,1]^n coordinates
+    /// * `x_norm` - Point in normalized `[0,1]^n` coordinates
     ///
     /// # Returns
     /// `(f_value, is_feasible)` where:
@@ -347,31 +533,91 @@ impl Direct {
     }
 
     // ──────────────────────────────────────────────────────────────────────
+    // Stop conditions — `*force_stop` and `nlopt_stop_time_()` of the C code
+    // ──────────────────────────────────────────────────────────────────────
+
+    /// C: `force_stop && *force_stop`.
+    #[inline]
+    fn stopped(&self) -> bool {
+        self.force_stop.load(Ordering::Relaxed)
+            || self.stop_probe.as_ref().is_some_and(|p| p())
+    }
+
+    /// C: `nlopt_stop_time_(start, maxtime)` = `maxtime > 0 && seconds() - start >= maxtime`.
+    #[inline]
+    fn time_exceeded(&self) -> bool {
+        self.options.max_time > 0.0 && seconds() - self.run_start >= self.options.max_time
+    }
+
+    /// Normalised coordinates of C's scratch `x` buffer at an error exit (`goto cleanup`).
+    fn scratch_x(&self) -> Vec<f64> {
+        let slot = self.last_x_slot.max(1);
+        (0..self.dim)
+            .map(|i| {
+                let c = self.storage.center(slot, i);
+                if self.last_x_evaluated {
+                    // dirinfcn_: x = (x + c2) * c1;  f(x);  x = x / c1 - c2
+                    let a = (c + self.xs2[i]) * self.xs1[i];
+                    a / self.xs1[i] - self.xs2[i]
+                } else {
+                    c
+                }
+            })
+            .collect()
+    }
+
+    /// `x[i] = c[minpos][i] * l[i] + l[i] * u[i]` (DIRect.c line 734, `l = xs1`, `u = xs2`).
+    fn x_from_minpos(&self) -> Vec<f64> {
+        let pos = self.minpos.max(1);
+        (0..self.dim)
+            .map(|i| {
+                let c = self.storage.center(pos, i);
+                c * self.xs1[i] + self.xs1[i] * self.xs2[i]
+            })
+            .collect()
+    }
+
+    // ──────────────────────────────────────────────────────────────────────
     // Initialization — matches direct_dirinit_() in DIRsubrout.c
     // ──────────────────────────────────────────────────────────────────────
 
     /// Initialize the DIRECT algorithm.
     ///
     /// Matches `direct_dirinit_()` in DIRsubrout.c (lines 1152-1321) exactly:
-    /// 1. Precompute thirds[k] and levels[k]
+    /// 1. Precompute `thirds[k]` and `levels[k]`
     /// 2. Set center of rect 1 to (0.5, ..., 0.5)
     /// 3. Evaluate center point
-    /// 4. For each dimension, sample at center ± thirds[1]
+    /// 4. For each dimension, sample at center ± `thirds[1]`
     /// 5. Evaluate all 2n sample points
     /// 6. Divide the initial rectangle (sort dims by min(f+,f-), trisect)
     /// 7. Insert initial rectangles into linked list storage
     ///
-    /// After initialization, function evaluation count = 2*n + 1.
+    /// After initialization, function evaluation count = 2*n + 1. If a stop condition fires
+    /// inside the initialisation (`force_stop`, `max_time`) or the storage is too small for the
+    /// first division, the run state records it and `minimize` reports it like C; calling
+    /// `initialize` directly just returns after that point.
     pub fn initialize(&mut self) -> Result<()> {
+        self.init_run().map(|_| ())
+    }
+
+    fn init_run(&mut self) -> Result<Option<Exit>> {
         let jones = self.jones();
         let n = self.dim;
 
-        // Initialize lists (matches direct_dirinitlist_ call in DIRect.c line 381)
+        // Per-depth list implementation for this run (`options.engine`), then empty lists
+        // (matches direct_dirinitlist_ call in DIRect.c line 381)
+        self.storage.set_list_index(match self.options.engine {
+            Engine::Reference => ListIndexKind::Reference,
+            Engine::Fast => ListIndexKind::Fast,
+        });
         self.storage.init_lists();
 
         // Precompute levels and thirds (matches dirinit_ lines 1208-1243)
         self.storage.precompute_levels(jones);
         self.storage.precompute_thirds();
+
+        // dirinit_: `*minf = HUGE_VAL` (line 1205)
+        self.minf = f64::INFINITY;
 
         // Set center of rect 1 to (0.5, ..., 0.5) with zero lengths
         // (matches dirinit_ lines 1244-1250)
@@ -384,6 +630,16 @@ impl Direct {
         let x_center = vec![0.5; n];
         let (f_center, feasible) = self.evaluate(&x_center);
         self.nfev += 1;
+        self.evals += 1;
+        self.last_x_slot = 1;
+        self.last_x_evaluated = true;
+
+        // dirinit_ lines 1252-1255: force_stop after the centre evaluation. C then reaches L100
+        // with `minpos` uninitialised (undefined); the centre is the only point there is.
+        if self.stopped() {
+            self.minpos = 1;
+            return Ok(Some(Exit::l100(DirectReturnCode::ForcedStop)));
+        }
 
         // Store result (matches dirinit_ lines 1251-1267)
         // help = 0 if feasible, 1 if infeasible
@@ -394,7 +650,7 @@ impl Direct {
 
         if help > 0 {
             // Infeasible center: f = HUGE_VAL (matches dirinit_ lines 1261-1264)
-            self.storage.f_values[2] = f64::INFINITY;
+            self.storage.set_f(1, f64::INFINITY, help as f64);
             self.fmax = f64::INFINITY;
             self.ifeasible_f = 1;
         } else {
@@ -406,25 +662,41 @@ impl Direct {
         self.minpos = 1;
         self.storage.point[1] = 0;
         self.storage.free = 2;
+        self.storage.ensure_slot(2);
 
         // Compute delta (matches dirinit_ line 1274)
         let delta = self.storage.thirds[1];
 
+        // dirinit_ lines 1275-1278: time check after the centre evaluation
+        if self.time_exceeded() {
+            return Ok(Some(Exit::l100(DirectReturnCode::MaxTimeExceeded)));
+        }
+
         // Get longest dimensions of rect 1 (matches dirinit_ line 1279)
         let (arrayi, maxi) = self.storage.get_longest_dims(1);
 
-        // Sample points (matches dirinit_ lines 1280-1284)
-        let new_start = self.sample_points(1, &arrayi, delta)?;
+        // Sample points (matches dirinit_ lines 1280-1284); failure = -4, x = scratch
+        let new_start = match self.sample_points_opt(1, &arrayi, delta) {
+            Some(s) => s,
+            None => return Ok(Some(Exit::cleanup(DirectReturnCode::SamplePointsFailed))),
+        };
 
         // Evaluate sample points (matches dirinit_ lines 1296-1300)
         self.evaluate_sample_points(new_start, maxi)?;
+
+        // dirinit_ lines 1301-1308: force_stop, then time
+        if self.stopped() {
+            return Ok(Some(Exit::l100(DirectReturnCode::ForcedStop)));
+        }
+        if self.time_exceeded() {
+            return Ok(Some(Exit::l100(DirectReturnCode::MaxTimeExceeded)));
+        }
 
         // Trace: log sample points and f-values after initialization evaluation
         #[cfg(feature = "trace")]
         {
             let mut pos = new_start;
-            for k in 0..maxi {
-                let dim_1based = arrayi[k];
+            for &dim_1based in &arrayi[..maxi] {
                 let pos_idx = pos;
                 let pos_f = self.storage.f_val(pos_idx);
                 let neg_idx = self.storage.point[pos_idx] as usize;
@@ -440,7 +712,9 @@ impl Direct {
 
         // Insert into linked lists (matches dirinit_ lines 1319-1320)
         let mut new_chain = new_start as i32;
-        self.storage.insert_into_list(&mut new_chain, maxi, 1, jones);
+        if !self.storage.insert_into_list(&mut new_chain, maxi, 1, jones) {
+            return Ok(Some(Exit::l100(DirectReturnCode::CapacityExceeded)));
+        }
 
         // Set actmaxdeep = 1 (matches DIRect.c line 426 after dirinit_ returns)
         self.actmaxdeep = 1;
@@ -450,7 +724,7 @@ impl Direct {
         trace_write!(self.tracer, "TRACE INIT center_f={:.17e} minf={:.17e} minpos={} nfev={}",
             f_center, self.minf, self.minpos, self.nfev);
 
-        Ok(())
+        Ok(None)
     }
 
     // ──────────────────────────────────────────────────────────────────────
@@ -474,35 +748,46 @@ impl Direct {
     ///
     /// # Returns
     /// The 1-based index of the first new rectangle (start of chain).
+    ///
+    /// # Errors
+    /// `SamplePointsFailed` when the free list is exhausted (C: `oops = 1`, return code `-4`).
     pub fn sample_points(
         &mut self,
         sample: usize,
         arrayi: &[usize],
         delta: f64,
     ) -> Result<usize> {
+        self.sample_points_opt(sample, arrayi, delta).ok_or_else(|| {
+            DirectError::SamplePointsFailed("No more free positions! Increase maxfunc.".into())
+        })
+    }
+
+    /// `sample_points` returning `None` on free-list exhaustion (C's `oops`).
+    fn sample_points_opt(&mut self, sample: usize, arrayi: &[usize], delta: f64) -> Option<usize> {
         let maxi = arrayi.len();
 
         // Record start of new chain (matches dirsamplepoints_ lines 900-901)
         let start = self.storage.free as usize;
         if start == 0 {
-            return Err(DirectError::SamplePointsFailed(
-                "No more free positions! Increase maxfunc.".into(),
-            ));
+            return None;
         }
+
+        // The `2 * maxi` slots taken below are `start, start + 1, ..` (the free list is the chain
+        // `i -> i + 1`; nothing is returned to it during a run), and the new `free` is the one
+        // after them. Materialise them all (clamped to MAXFUNC) so that the loop only touches
+        // slots the storage holds and the invariant `mat > free` is kept.
+        self.storage.ensure_slot((start + 2 * maxi).max(sample));
 
         // Allocate 2*maxi new rects, copy center and lengths from sample
         // (matches dirsamplepoints_ lines 903-922)
         let mut last_pos = start;
         for _k in 0..(2 * maxi) {
             let free_idx = self.storage.free as usize;
-            self.storage.copy_center(free_idx, sample);
-            self.storage.copy_lengths(free_idx, sample);
+            self.storage.copy_slot(free_idx, sample);
             last_pos = free_idx;
             self.storage.free = self.storage.point[free_idx];
             if self.storage.free == 0 {
-                return Err(DirectError::SamplePointsFailed(
-                    "No more free positions! Increase maxfunc.".into(),
-                ));
+                return None;
             }
         }
         // Terminate chain (matches dirsamplepoints_ line 923)
@@ -510,21 +795,25 @@ impl Direct {
 
         // Set offsets: positive then negative for each dimension
         // (matches dirsamplepoints_ lines 924-934)
+        // All the slots touched here were materialised by the `ensure_slot` above.
+        let n = self.dim;
+        let storage = &mut self.storage;
+        let (centers, point) = (&mut storage.centers[..], &storage.point[..]);
         let mut pos = start;
         for &dim_1based in &arrayi[..maxi] {
             let dim_j = dim_1based - 1; // convert to 0-based
-            let center_val = self.storage.center(sample, dim_j);
+            let center_val = centers[sample * n + dim_j];
 
             // Positive offset
-            self.storage.set_center(pos, dim_j, center_val + delta);
-            let next = self.storage.point[pos] as usize;
+            centers[pos * n + dim_j] = center_val + delta;
+            let next = point[pos] as usize;
 
             // Negative offset
-            self.storage.set_center(next, dim_j, center_val - delta);
-            pos = self.storage.point[next] as usize;
+            centers[next * n + dim_j] = center_val - delta;
+            pos = point[next] as usize;
         }
 
-        Ok(start)
+        Some(start)
     }
 
     // ──────────────────────────────────────────────────────────────────────
@@ -542,20 +831,25 @@ impl Direct {
     /// # Parallelization
     ///
     /// When `options.parallel` is `true` and the point count meets
-    /// `min_parallel_evals`, evaluations are performed in parallel using rayon.
-    /// All coordinates are collected first, evaluated concurrently, then results
-    /// are applied to storage in the same sequential order as the serial path.
-    /// This preserves bit-identical results regardless of thread scheduling.
+    /// `min_parallel_evals`, the objective is called for all points of the rectangle
+    /// concurrently with rayon. The results are then applied to storage in chain order by the
+    /// same code the serial path uses (`apply_sample_results`),
+    /// so the stored values, `fmax`, flags and `minf`/`minpos` are bit-identical to the serial
+    /// run for a pure objective. Only the order of the objective calls differs.
     ///
     /// When `options.parallel` is `false`, evaluation order is identical to
     /// NLOPT C: positive offset first, then negative, for each dimension.
     ///
     /// # Force-stop handling
     ///
-    /// Matches NLOPT's `force_stop` check in `direct_dirsamplef_()` (DIRserial.c
-    /// lines 86–92, 124–126): if `force_stop` is set, the function value is set
-    /// to `fmax` and the feasibility flag is set to -1.0 (setup error), matching
-    /// `kret = -1`.
+    /// Literal port of the C loop (DIRserial.c lines 74-133): before each point `*force_stop` is
+    /// read; if set the objective is skipped and the value is `fmax`; after the (possible)
+    /// evaluation `*force_stop` is read again and, if set, the point is marked `kret = -1`
+    /// (flag `-1`, never a feasible minimum). `nfev` counts only objective calls made.
+    /// A stop request raised *by the objective* is inherently order dependent when points are
+    /// evaluated concurrently: which of the concurrent calls had already started is not
+    /// reproducible (the same holds for `max_time`). Stop requests that are set before the
+    /// rectangle is evaluated behave exactly as in the serial path.
     ///
     /// # Arguments
     /// * `new_start` — 1-based index of first new rectangle in chain
@@ -570,138 +864,67 @@ impl Direct {
 
         if self.options.parallel && total >= self.options.min_parallel_evals {
             // ── Parallel path ──
-            // Collect all normalized coordinates from the linked list
-            let mut indices: Vec<usize> = Vec::with_capacity(total);
-            let mut points: Vec<Vec<f64>> = Vec::with_capacity(total);
+            let mut points = std::mem::take(&mut self.scratch.points);
+            let mut results = std::mem::take(&mut self.scratch.results);
+            points.clear();
             let mut pos = new_start;
             for _ in 0..total {
-                indices.push(pos);
-                let x_norm: Vec<f64> = (0..n)
-                    .map(|i| self.storage.center(pos, i))
-                    .collect();
-                points.push(x_norm);
+                points.extend_from_slice(&self.storage.centers[pos * n..(pos + 1) * n]);
                 pos = self.storage.point[pos] as usize;
             }
-
-            // Evaluate all points in parallel
-            let func = Arc::clone(&self.func);
-            let force_stop = Arc::clone(&self.force_stop);
-            let xs1 = &self.xs1;
-            let xs2 = &self.xs2;
-            let fmax_before = self.fmax;
-
-            let results: Vec<(f64, i32)> = points
-                .par_iter()
-                .map(|x_norm| {
-                    if force_stop.load(Ordering::Relaxed) {
-                        (fmax_before, -1)
-                    } else {
-                        let mut x_actual = vec![0.0; n];
-                        for i in 0..n {
-                            x_actual[i] = (x_norm[i] + xs2[i]) * xs1[i];
-                        }
-                        let f = func(&x_actual);
-                        if f.is_finite() {
-                            (f, 0) // kret = 0: feasible
-                        } else {
-                            (f64::MAX, 1) // kret >= 1: infeasible
-                        }
-                    }
-                })
-                .collect();
-
-            self.nfev += total;
-
-            // Apply results to storage sequentially (matching C's ordering)
-            for (j, &idx) in indices.iter().enumerate() {
-                let (f_val, kret) = results[j];
-                self.iinfeasible = self.iinfeasible.max(kret);
-
-                if kret == 0 {
-                    // Feasible (matches dirsamplef_ lines 97-109)
-                    self.storage.set_f(idx, f_val, 0.0);
-                    self.ifeasible_f = 0;
-                    self.fmax = self.fmax.max(f_val);
-                } else if kret >= 1 {
-                    // Infeasible (matches dirsamplef_ lines 111-119)
-                    self.storage.set_f(idx, self.fmax, 2.0);
-                } else {
-                    // kret == -1: force_stop / setup error (matches dirsamplef_ lines 124-126)
-                    self.storage.set_f(idx, self.fmax, -1.0);
-                }
-            }
-
-            // Second pass: update minf, minpos for feasible points only
-            // (matches dirsamplef_ lines 141-149)
-            for &idx in &indices {
-                if self.storage.f_val(idx) < self.minf
-                    && self.storage.f_flag(idx) == 0.0
-                {
-                    self.minf = self.storage.f_val(idx);
-                    self.minpos = idx;
-                }
-            }
+            self.eval_points_parallel(&points, &mut results);
+            self.count_evaluated(&results);
+            self.apply_sample_results(new_start, &results);
+            self.scratch.points = points;
+            self.scratch.results = results;
         } else {
             // ── Serial path — identical to NLOPT C evaluation order ──
             let mut pos = new_start;
 
-            // Pre-allocate reusable buffers to avoid per-point heap allocation
-            let mut x_norm = vec![0.0; n];
-            let mut x_actual = vec![0.0; n];
+            // Reusable buffer: no per-point heap allocation
+            let mut x_actual = std::mem::take(&mut self.scratch.x_actual);
+            x_actual.resize(n, 0.0);
 
             // First pass: evaluate all 2*maxi points
             // (matches dirsamplef_ lines 73-133)
             for _j in 0..total {
-                // Check force_stop before evaluation (matches dirsamplef_ lines 86-87)
-                if self.force_stop.load(Ordering::Relaxed) {
-                    self.storage.set_f(pos, self.fmax, -1.0);
-                    self.nfev += 1;
-                    self.iinfeasible = self.iinfeasible.max(-1);
-                    pos = self.storage.point[pos] as usize;
-                    continue;
-                }
+                // x[i] = c[i][pos]  (the scratch buffer receives the point even if skipped)
+                self.last_x_slot = pos;
 
-                // Copy center to reusable buffer
-                let center_slice = &self.storage.centers[pos * n..(pos + 1) * n];
-                x_norm.copy_from_slice(center_slice);
-
-                // Evaluate (matches dirinfcn_ call in dirsamplef_ line 89)
-                let (f_val, feasible) = self.evaluate_with_buf(&x_norm, &mut x_actual);
-                self.nfev += 1;
-
-                // Check force_stop after evaluation (matches dirsamplef_ lines 91-92)
-                if self.force_stop.load(Ordering::Relaxed) {
-                    self.storage.set_f(pos, self.fmax, -1.0);
-                    pos = self.storage.point[pos] as usize;
-                    continue;
-                }
-
-                let kret: i32 = if feasible { 0 } else { 1 };
-                self.iinfeasible = self.iinfeasible.max(kret);
-
-                if kret == 0 {
-                    // Feasible (matches dirsamplef_ lines 97-109)
-                    self.storage.set_f(pos, f_val, 0.0);
-                    self.ifeasible_f = 0;
-                    self.fmax = self.fmax.max(f_val);
+                let mut kret: i32;
+                let f_val: f64;
+                let evaluated;
+                if self.stopped() {
+                    // C: `f[pos][0] = *fmax` (evaluation skipped)
+                    f_val = self.fmax;
+                    kret = 0;
+                    evaluated = false;
                 } else {
-                    // Infeasible: kret >= 1 (matches dirsamplef_ lines 111-119)
-                    self.storage.set_f(pos, self.fmax, 2.0);
+                    // dirinfcn_ on the stored centre
+                    let (f, feasible) = self
+                        .evaluate_with_buf(&self.storage.centers[pos * n..(pos + 1) * n], &mut x_actual);
+                    self.nfev += 1;
+                    self.evals += 1;
+                    f_val = f;
+                    kret = if feasible { 0 } else { 1 };
+                    evaluated = true;
+                }
+                self.last_x_evaluated = evaluated;
+                // C: `if (force_stop && *force_stop) kret = -1;` (also after a real evaluation)
+                if self.stopped() {
+                    kret = -1;
                 }
 
+                self.apply_sample_result(pos, PointResult { f: f_val, kret, evaluated });
                 pos = self.storage.point[pos] as usize;
             }
+            self.scratch.x_actual = x_actual;
 
             // Second pass: update minf, minpos for feasible points only
             // (matches dirsamplef_ lines 141-149)
             pos = new_start;
             for _j in 0..total {
-                if self.storage.f_val(pos) < self.minf
-                    && self.storage.f_flag(pos) == 0.0
-                {
-                    self.minf = self.storage.f_val(pos);
-                    self.minpos = pos;
-                }
+                self.update_minimum(pos);
                 pos = self.storage.point[pos] as usize;
             }
         }
@@ -709,202 +932,414 @@ impl Direct {
         Ok(())
     }
 
+    /// Count the objective calls of `results` (`nfev`, `evals`).
+    #[inline]
+    fn count_evaluated(&mut self, results: &[PointResult]) {
+        let evaluated = results.iter().filter(|r| r.evaluated).count();
+        self.nfev += evaluated;
+        self.evals += evaluated as u64;
+    }
+
+    /// Both passes of `dirsamplef_` for results computed elsewhere: apply `results` to the chain
+    /// starting at `new_start` in order (the scratch-`x` bookkeeping included), then update
+    /// `minf`/`minpos`.
+    fn apply_sample_results(&mut self, new_start: usize, results: &[PointResult]) {
+        let mut pos = new_start;
+        for r in results {
+            self.last_x_slot = pos;
+            self.last_x_evaluated = r.evaluated;
+            self.apply_sample_result(pos, *r);
+            pos = self.storage.point[pos] as usize;
+        }
+        pos = new_start;
+        for _ in results {
+            self.update_minimum(pos);
+            pos = self.storage.point[pos] as usize;
+        }
+    }
+
+    /// dirsamplef_ lines 96-126 for one point: record `kret`, set flag/value, track `fmax`.
+    /// A skipped point (`!evaluated`) takes the `fmax` current at this moment, exactly as the
+    /// serial loop does.
+    #[inline]
+    fn apply_sample_result(&mut self, idx: usize, r: PointResult) {
+        let kret = r.kret;
+        let f_val = if r.evaluated { r.f } else { self.fmax };
+        // *iinfesiblef = MAX(*iinfesiblef, kret);
+        if kret > self.iinfeasible {
+            self.iinfeasible = kret;
+        }
+        if kret == 0 {
+            // Feasible: f(2,pos) = 0; *ifeasiblef = 0; fmax = MAX(f, fmax)
+            self.storage.set_f(idx, f_val, 0.0);
+            self.ifeasible_f = 0;
+            self.fmax = c_max(f_val, self.fmax);
+        }
+        if kret >= 1 {
+            // Infeasible: flag 2, value = current fmax
+            self.storage.set_f(idx, self.fmax, 2.0);
+        }
+        if kret == -1 {
+            // Setup failure / forced stop: flag -1 (the value stays as stored: fmax if skipped)
+            self.storage.set_f(idx, f_val, -1.0);
+        }
+    }
+
+    /// dirsamplef_ lines 141-149 for one point.
+    #[inline]
+    fn update_minimum(&mut self, idx: usize) {
+        // value and flag of the slot (zeros for a slot never materialised), one range check
+        let f = self.storage.f_values.get(idx * 2..idx * 2 + 2).unwrap_or(&[0.0, 0.0]);
+        if f[0] < self.minf && f[1] == 0.0 {
+            self.minf = f[0];
+            self.minpos = idx;
+        }
+    }
+
+    /// Borrowed view of everything an evaluation needs, so that worker threads share it without
+    /// borrowing the whole optimizer.
+    fn evaluator(&self) -> Evaluator<'_> {
+        Evaluator {
+            func: &*self.func,
+            force_stop: &self.force_stop,
+            probe: self.stop_probe.as_deref(),
+            xs1: &self.xs1,
+            xs2: &self.xs2,
+        }
+    }
+
+    /// Evaluate `points` (`dim` normalised coordinates each, back to back) with rayon, in
+    /// parallel. Results come back in point order. See [`Evaluator::eval`] for the per-point
+    /// stop handling.
+    fn eval_points_parallel(&self, points: &[f64], out: &mut Vec<PointResult>) {
+        let n = self.dim;
+        let ev = self.evaluator();
+        points
+            .par_chunks(n)
+            .map_init(|| vec![0.0; n], |x_actual, x_norm| ev.eval(x_norm, x_actual))
+            .collect_into_vec(out);
+    }
+
+    /// The same evaluation on the calling thread, in point order.
+    fn eval_points_serial(&self, points: &[f64], out: &mut Vec<PointResult>) {
+        let n = self.dim;
+        let ev = self.evaluator();
+        let mut x_actual = vec![0.0; n];
+        out.clear();
+        out.extend(points.chunks_exact(n).map(|x_norm| ev.eval(x_norm, &mut x_actual)));
+    }
+
+    // ──────────────────────────────────────────────────────────────────────
+    // Selected rectangles — the loop of DIRect.c lines 487-607
+    // ──────────────────────────────────────────────────────────────────────
+
+    /// Process the selected rectangles `po[from..]` one after the other, exactly as the C loop.
+    /// Returns `Some(exit)` if the run terminated.
+    fn process_selected_rects(
+        &mut self,
+        po: &PotentiallyOptimal,
+        from: usize,
+        mdeep: i32,
+        jones: i32,
+        numfunc: &mut usize,
+    ) -> Result<Option<Exit>> {
+        for j in from..po.count {
+            // Skip if this slot was eliminated (0 = empty)
+            let help = po.indices[j];
+            if help <= 0 {
+                continue;
+            }
+            if let Some(exit) =
+                self.process_rect(help as usize, po.rect_levels[j], mdeep, jones, numfunc)?
+            {
+                return Ok(Some(exit));
+            }
+        }
+        Ok(None)
+    }
+
+    /// One pass of the C loop body for rectangle `help_idx` at list level `actdeep`: remove it
+    /// from its list, sample, evaluate, divide and insert the children.
+    fn process_rect(
+        &mut self,
+        help_idx: usize,
+        actdeep: i32,
+        mdeep: i32,
+        jones: i32,
+        numfunc: &mut usize,
+    ) -> Result<Option<Exit>> {
+        // Check max depth (DIRect.c lines 500-505). C computes `delta` first; that
+        // read is side-effect free and only in range once this check has passed.
+        if actdeep + 1 >= mdeep {
+            return Ok(Some(Exit::l100(DirectReturnCode::CapacityExceeded)));
+        }
+
+        // Compute delta for sampling (DIRect.c lines 492-494)
+        let actdeep_div = self.storage.get_max_deep(help_idx);
+        let delta = self.storage.thirds[(actdeep_div + 1) as usize];
+
+        // Update actmaxdeep (DIRect.c line 506)
+        self.actmaxdeep = self.actmaxdeep.max(actdeep);
+
+        // Remove rectangle from anchor list (DIRect.c lines 507-516)
+        self.storage.remove_from_list_at_depth(help_idx, actdeep);
+
+        // Get longest dimensions (DIRect.c line 523)
+        let mut dims = std::mem::take(&mut self.scratch.dims);
+        let maxi = self.storage.get_longest_dims_into(help_idx, &mut dims);
+
+        // Sample new points (DIRect.c lines 530-539); -4 leaves via cleanup
+        let out = match self.sample_points_opt(help_idx, &dims, delta) {
+            None => Ok(Some(Exit::cleanup(DirectReturnCode::SamplePointsFailed))),
+            Some(new_start) => self
+                // Evaluate sample points (DIRect.c lines 544-548)
+                .evaluate_sample_points(new_start, maxi)
+                .and_then(|()| {
+                    self.finish_rect(help_idx, new_start, actdeep_div, jones, &dims, maxi, numfunc)
+                }),
+        };
+        self.scratch.dims = dims;
+        out
+    }
+
+    /// The C loop body after the sample points have been evaluated and applied: stop checks,
+    /// division, insertion of the children, `numfunc` update.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_rect(
+        &mut self,
+        help_idx: usize,
+        new_start: usize,
+        actdeep_div: i32,
+        jones: i32,
+        dims: &[usize],
+        maxi: usize,
+        numfunc: &mut usize,
+    ) -> Result<Option<Exit>> {
+        // Trace: log sample points and f-values
+        #[cfg(feature = "trace")]
+        {
+            let mut pos = new_start;
+            for &dim_1based in &dims[..maxi] {
+                let pos_idx = pos;
+                let pos_f = self.storage.f_val(pos_idx);
+                let neg_idx = self.storage.point[pos_idx] as usize;
+                let neg_f = self.storage.f_val(neg_idx);
+                trace_write!(self.tracer, "TRACE SAMPLE rect={} dim={} pos_idx={} pos_f={:.17e} neg_idx={} neg_f={:.17e}",
+                    help_idx, dim_1based, pos_idx, pos_f, neg_idx, neg_f);
+                pos = self.storage.point[neg_idx] as usize;
+            }
+        }
+
+        // Check force_stop (DIRect.c lines 549-552), then max time (553-556)
+        if self.stopped() {
+            return Ok(Some(Exit::l100(DirectReturnCode::ForcedStop)));
+        }
+        if self.time_exceeded() {
+            return Ok(Some(Exit::l100(DirectReturnCode::MaxTimeExceeded)));
+        }
+
+        // Divide the rectangle (DIRect.c lines 566-567)
+        self.divide_rectangle(new_start, actdeep_div, help_idx, dims, maxi);
+
+        // Insert new rects into sorted lists (DIRect.c lines 571-572)
+        let mut start_chain = new_start as i32;
+        if !self
+            .storage
+            .insert_into_list(&mut start_chain, maxi, help_idx, jones)
+        {
+            // level index past `anchor` (C: out-of-bounds write, undefined)
+            return Ok(Some(Exit::l100(DirectReturnCode::CapacityExceeded)));
+        }
+
+        // Trace: log division result
+        #[cfg(feature = "trace")]
+        {
+            let lengths_str: String = (0..self.dim)
+                .map(|d| self.storage.length(help_idx, d).to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            trace_write!(self.tracer, "TRACE DIVIDE rect={} maxi={} dims=[{}] lengths_after=[{}]",
+                help_idx, maxi,
+                dims[..maxi].iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","),
+                lengths_str);
+        }
+
+        // Update function evaluation count (DIRect.c line 576)
+        *numfunc += 2 * maxi;
+        Ok(None)
+    }
+
     // ──────────────────────────────────────────────────────────────────────
     // Batch evaluate — parallel evaluation across multiple selected rects
     // ──────────────────────────────────────────────────────────────────────
 
-    /// Evaluate ALL sample points from multiple selected rectangles in one
-    /// parallel batch, then divide and insert each rectangle sequentially.
+    /// Process the selected rectangles of one iteration with one parallel evaluation batch.
     ///
-    /// # Deviation from NLOPT C
+    /// The result is the same as [`process_selected_rects`](Self::process_selected_rects), for
+    /// any pure objective: same `x`, `f`, `nfev`, return code and iteration count, including the
+    /// `-4` (rectangle capacity) and `-6` (maximum depth) exits. Only the order of the objective
+    /// calls differs.
     ///
-    /// NLOPT C processes each selected rectangle sequentially in the main loop
-    /// of `direct_direct_()` (DIRect.c lines 490–572): for each rectangle it
-    /// calls `dirsamplepoints_()` → `dirsamplef_()` → `dirdivide_()` →
-    /// `dirinsertlist_()` before moving to the next rectangle.
+    /// How: the sample points of a rectangle depend only on its own centre and side lengths
+    /// (`centre ± delta` in each longest dimension), not on what was inserted or evaluated
+    /// before it. So the points of a *prefix* of the selected rectangles are computed up front
+    /// with the same arithmetic as `sample_points_opt` and evaluated in one parallel batch. The
+    /// structural part — remove from the list, allocate the children, store the values, divide,
+    /// insert — is then applied strictly rectangle by rectangle in the serial order, so list
+    /// order, tie handling and `fmax` bookkeeping cannot differ.
     ///
-    /// This batch mode collects ALL sample points from ALL selected rectangles
-    /// first, evaluates them in one parallel batch using rayon, then processes
-    /// division and insertion sequentially for each rectangle.
+    /// The prefix ends before the first rectangle for which the serial run would stop on
+    /// capacity (`-6` depth check, or too few free rectangle slots for its children, `-4`);
+    /// that rectangle and everything after it go through the serial routine, which fails
+    /// exactly like the serial run, without evaluating its points.
     ///
-    /// # Parallelization impact
+    /// # Stop conditions
     ///
-    /// Function evaluations may occur in a different order than NLOPT C, but
-    /// the final results are deterministic and bit-identical to the serial path
-    /// because storage updates are applied in the same sequential order.
+    /// `force_stop` and `max_time` are checked per rectangle in serial order while applying, but
+    /// the objective has been called for the whole prefix by then. A stop request raised by the
+    /// objective itself, or `max_time` expiring mid-batch, therefore ends the run at a
+    /// rectangle boundary that depends on timing, and calls for later rectangles of the batch
+    /// may already have been made (counted in `evals`). Without such stops the run is
+    /// deterministic.
     ///
-    /// Returns `Some(DirectReturnCode)` if a termination condition was hit.
+    /// Returns `Some(exit)` if the run terminated.
     fn process_selected_rects_batch(
         &mut self,
-        po: &crate::storage::PotentiallyOptimal,
+        po: &PotentiallyOptimal,
         mdeep: i32,
-        start_time: &std::time::Instant,
-    ) -> std::result::Result<Option<crate::error::DirectReturnCode>, DirectError> {
-        use crate::error::DirectReturnCode;
+        numfunc: &mut usize,
+    ) -> Result<Option<Exit>> {
+        let n = self.dim;
+        let jones = self.jones();
 
-        // Phase 1: Prepare all selected rectangles — collect metadata and create sample points
-        struct RectInfo {
+        // `sample_points_opt` takes `m` slots from the free list `free, free+1, .., maxfunc` and
+        // fails if the list runs empty, i.e. it succeeds iff `free + m <= maxfunc`.
+        let free0 = self.storage.free as usize;
+        let avail = self.storage.maxfunc.saturating_sub(free0);
+
+        struct Planned {
             help_idx: usize,
+            actdeep: i32,
             actdeep_div: i32,
-            arrayi: Vec<usize>,
+            delta: f64,
+            /// Range of this rectangle's longest dimensions in `dims`.
+            dims_at: usize,
             maxi: usize,
-            new_start: usize,
+            /// Index of its first sample point in `points` / `results`.
+            point_at: usize,
         }
 
-        let mut rect_infos: Vec<RectInfo> = Vec::new();
-
+        // ── Phase 1: plan the prefix and compute its sample points ──
+        let mut dims = Vec::new();
+        let mut points = std::mem::take(&mut self.scratch.points);
+        points.clear();
+        let mut plans: Vec<Planned> = Vec::new();
+        let mut used = 0usize;
+        let mut resume = po.count;
         for j in 0..po.count {
-            let actdeep = po.rect_levels[j];
             let help = po.indices[j];
-
             if help <= 0 {
                 continue;
             }
-
             let help_idx = help as usize;
+            let actdeep = po.rect_levels[j];
+            let fits = actdeep + 1 < mdeep && free0 != 0;
+            let dims_at = dims.len();
+            let maxi = if fits {
+                self.storage.append_longest_dims(help_idx, &mut dims)
+            } else {
+                0
+            };
+            if !fits || used + 2 * maxi > avail {
+                dims.truncate(dims_at);
+                resume = j;
+                break;
+            }
+            used += 2 * maxi;
 
             let actdeep_div = self.storage.get_max_deep(help_idx);
             let delta = self.storage.thirds[(actdeep_div + 1) as usize];
-
-            if actdeep + 1 >= mdeep {
-                return Ok(Some(DirectReturnCode::OutOfMemory));
+            let point_at = points.len() / n;
+            for &dim_1based in &dims[dims_at..] {
+                let dim_j = dim_1based - 1;
+                let c = self.storage.center(help_idx, dim_j);
+                for offset in [c + delta, c - delta] {
+                    let at = points.len();
+                    points.extend_from_slice(&self.storage.centers[help_idx * n..(help_idx + 1) * n]);
+                    points[at + dim_j] = offset;
+                }
             }
-
-            self.actmaxdeep = self.actmaxdeep.max(actdeep);
-
-            // Remove rectangle from anchor list
-            self.storage.remove_from_list_at_depth(help_idx, actdeep);
-
-            // Get longest dimensions
-            let (arrayi, maxi) = self.storage.get_longest_dims(help_idx);
-
-            // Create sample points (allocates from free list, sets offsets)
-            let new_start = self.sample_points(help_idx, &arrayi, delta)?;
-
-            rect_infos.push(RectInfo {
-                help_idx,
-                actdeep_div,
-                arrayi,
-                maxi,
-                new_start,
-            });
+            plans.push(Planned { help_idx, actdeep, actdeep_div, delta, dims_at, maxi, point_at });
         }
 
-        if rect_infos.is_empty() {
-            return Ok(None);
-        }
-
-        // Phase 2: Collect ALL sample point coordinates across all rects
-        let n = self.dim;
-        let mut all_indices: Vec<usize> = Vec::new();
-        let mut all_points: Vec<Vec<f64>> = Vec::new();
-        let mut rect_boundaries: Vec<(usize, usize)> = Vec::new(); // (start_in_all, count)
-
-        for info in &rect_infos {
-            let total = 2 * info.maxi;
-            let start_idx = all_indices.len();
-
-            let mut pos = info.new_start;
-            for _ in 0..total {
-                all_indices.push(pos);
-                let x_norm: Vec<f64> = (0..n)
-                    .map(|i| self.storage.center(pos, i))
-                    .collect();
-                all_points.push(x_norm);
-                pos = self.storage.point[pos] as usize;
-            }
-
-            rect_boundaries.push((start_idx, total));
-        }
-
-        // Phase 3: Evaluate ALL points — use parallel only if batch meets threshold
-        let func = Arc::clone(&self.func);
-        let force_stop = Arc::clone(&self.force_stop);
-        let xs1 = &self.xs1;
-        let xs2 = &self.xs2;
-        let fmax_before = self.fmax;
-
-        let eval_one = |x_norm: &Vec<f64>| -> (f64, i32) {
-            if force_stop.load(Ordering::Relaxed) {
-                (fmax_before, -1)
+        if !plans.is_empty() {
+            // ── Phase 2: evaluate every point of the prefix at once ──
+            let mut results = std::mem::take(&mut self.scratch.results);
+            if points.len() / n >= self.options.min_parallel_evals {
+                self.eval_points_parallel(&points, &mut results);
             } else {
-                let mut x_actual = vec![0.0; n];
-                for i in 0..n {
-                    x_actual[i] = (x_norm[i] + xs2[i]) * xs1[i];
-                }
-                let f = func(&x_actual);
-                if f.is_finite() {
-                    (f, 0)
-                } else {
-                    (f64::MAX, 1)
-                }
+                self.eval_points_serial(&points, &mut results);
             }
-        };
+            self.count_evaluated(&results);
 
-        let results: Vec<(f64, i32)> = if all_points.len() >= self.options.min_parallel_evals {
-            all_points.par_iter().map(eval_one).collect()
-        } else {
-            all_points.iter().map(eval_one).collect()
-        };
-
-        self.nfev += all_indices.len();
-
-        // Phase 4: Apply results to storage sequentially, per rectangle
-        for (rect_idx, info) in rect_infos.iter().enumerate() {
-            let (start_in_all, count) = rect_boundaries[rect_idx];
-
-            // Apply evaluation results for this rect's sample points
-            for k in 0..count {
-                let global_k = start_in_all + k;
-                let idx = all_indices[global_k];
-                let (f_val, kret) = results[global_k];
-                self.iinfeasible = self.iinfeasible.max(kret);
-
-                if kret == 0 {
-                    self.storage.set_f(idx, f_val, 0.0);
-                    self.ifeasible_f = 0;
-                    self.fmax = self.fmax.max(f_val);
-                } else if kret >= 1 {
-                    self.storage.set_f(idx, self.fmax, 2.0);
-                } else {
-                    self.storage.set_f(idx, self.fmax, -1.0);
-                }
-            }
-
-            // Update minf/minpos for this rect's sample points
-            for k in 0..count {
-                let idx = all_indices[start_in_all + k];
-                if self.storage.f_val(idx) < self.minf
-                    && self.storage.f_flag(idx) == 0.0
+            // ── Phase 3: apply, rectangle by rectangle, in the serial order ──
+            let mut exit = None;
+            for p in &plans {
+                self.actmaxdeep = self.actmaxdeep.max(p.actdeep);
+                self.storage.remove_from_list_at_depth(p.help_idx, p.actdeep);
+                let rect_dims = &dims[p.dims_at..p.dims_at + p.maxi];
+                let new_start = match self.sample_points_opt(p.help_idx, rect_dims, p.delta) {
+                    Some(s) => s,
+                    // cannot happen: the free list was checked in phase 1
+                    None => {
+                        exit = Some(Exit::cleanup(DirectReturnCode::SamplePointsFailed));
+                        break;
+                    }
+                };
+                let count = 2 * p.maxi;
+                #[cfg(any(debug_assertions, feature = "cross-check"))]
                 {
-                    self.minf = self.storage.f_val(idx);
-                    self.minpos = idx;
+                    // the precomputed points are the centres `sample_points_opt` just wrote
+                    let mut pos = new_start;
+                    for k in 0..count {
+                        let want = &points[(p.point_at + k) * n..(p.point_at + k + 1) * n];
+                        let got = &self.storage.centers[pos * n..(pos + 1) * n];
+                        assert!(
+                            want.iter().zip(got).all(|(a, b)| a.to_bits() == b.to_bits()),
+                            "batch sample point differs from sample_points_opt"
+                        );
+                        pos = self.storage.point[pos] as usize;
+                    }
+                }
+                self.apply_sample_results(new_start, &results[p.point_at..p.point_at + count]);
+                match self.finish_rect(
+                    p.help_idx,
+                    new_start,
+                    p.actdeep_div,
+                    jones,
+                    rect_dims,
+                    p.maxi,
+                    numfunc,
+                )? {
+                    None => {}
+                    Some(e) => {
+                        exit = Some(e);
+                        break;
+                    }
                 }
             }
-
-            // Check force_stop
-            if self.force_stop.load(Ordering::Relaxed) {
-                return Ok(Some(DirectReturnCode::ForcedStop));
+            self.scratch.results = results;
+            self.scratch.points = points;
+            if exit.is_some() {
+                return Ok(exit);
             }
-
-            // Check max time
-            if self.options.max_time > 0.0
-                && start_time.elapsed().as_secs_f64() >= self.options.max_time
-            {
-                return Ok(Some(DirectReturnCode::MaxTimeExceeded));
-            }
-
-            // Divide the rectangle
-            self.divide_rectangle(info.new_start, info.actdeep_div, info.help_idx, &info.arrayi, info.maxi);
-
-            // Insert new rects into sorted lists
-            let jones = self.jones();
-            let mut start_chain = info.new_start as i32;
-            self.storage
-                .insert_into_list(&mut start_chain, info.maxi, info.help_idx, jones);
+        } else {
+            self.scratch.points = points;
         }
 
-        Ok(None)
+        // ── Phase 4: the rest runs exactly like the serial loop (and ends the run at the
+        // rectangle that did not fit) ──
+        self.process_selected_rects(po, resume, mdeep, jones, numfunc)
     }
 
     // ──────────────────────────────────────────────────────────────────────
@@ -915,9 +1350,9 @@ impl Direct {
     ///
     /// Matches `direct_dirdivide_()` in DIRsubrout.c (lines 944-1009).
     ///
-    /// 1. For each longest dimension: compute w[j] = min(f+, f-) where f+ and f-
+    /// 1. For each longest dimension: compute `w[j] = min(f+, f-)` where f+ and f-
     ///    are the function values of the positive and negative children.
-    /// 2. Sort dimensions by w[j] ascending (stable sort matching dirinsertlist_2__).
+    /// 2. Sort dimensions by `w[j]` ascending (stable sort matching dirinsertlist_2__).
     /// 3. For each dimension in sorted order: increment the length index for the parent
     ///    and all children from that dimension onward.
     ///
@@ -940,46 +1375,62 @@ impl Direct {
     ) {
         // Step 1: Walk chain collecting pairs and computing w values
         // (matches dirdivide_ lines 972-987)
-        let mut dim_info: Vec<(f64, usize, usize)> = Vec::with_capacity(maxi);
+        let mut dim_info = std::mem::take(&mut self.scratch.dim_info);
+        dim_info.clear();
         // Each entry: (w_value, dimension_1based, positive_child_idx)
 
         let mut pos = new_start;
+        let mut top_slot = sample;
         for &dim_1based in &arrayi[..maxi] {
             let pos_child = pos;
             let f_pos = self.storage.f_val(pos_child);
 
             let neg_pos = self.storage.point[pos_child] as usize;
             let f_neg = self.storage.f_val(neg_pos);
-            let w = f_pos.min(f_neg);
+            let w = c_min(f_neg, f_pos); // C: d__1 = f[neg], d__2 = w[j] = f[pos]; MIN(d__1, d__2)
 
             dim_info.push((w, dim_1based, pos_child));
+            top_slot = top_slot.max(pos_child).max(neg_pos);
 
             pos = self.storage.point[neg_pos] as usize;
         }
+        // The parent and the children were handed out by `sample_points`, so they are
+        // materialised; this keeps hand-built chains (tests) valid for the raw writes below.
+        self.storage.ensure_slot(top_slot);
 
-        // Step 2: Sort by w value ascending (stable sort matching NLOPT's insertion sort)
-        // (matches dirinsertlist_2__ behavior)
-        dim_info.sort_by(|a, b| {
-            a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
-        });
+        // Step 2: Sort by w value ascending, stable (matches NLOPT's insertion sort,
+        // dirinsertlist_2__). An insertion sort: `maxi <= dim` is small.
+        for i in 1..dim_info.len() {
+            let x = dim_info[i];
+            let mut k = i;
+            // C (dirinsertlist_2__): `w[start] > w[j]`, walking past entries that are `<= w[j]`
+            while k > 0 && dim_info[k - 1].0 > x.0 {
+                dim_info[k] = dim_info[k - 1];
+                k -= 1;
+            }
+            dim_info[k] = x;
+        }
 
         // Step 3: Set lengths — dimensions divided first get their length incremented
         // in all subsequent children
         // (matches dirdivide_ lines 989-1008)
         let new_len = current_length + 1;
+        let n = self.dim;
+        let (lengths, point) = (&mut self.storage.lengths, &self.storage.point);
         for (i, &(_, dim_1based, _)) in dim_info.iter().enumerate() {
             let dim_k = dim_1based - 1; // convert to 0-based
 
             // Parent gets this dimension's length incremented
-            self.storage.set_length(sample, dim_k, new_len);
+            lengths[sample * n + dim_k] = new_len;
 
             // All children from dimension i onward get this dimension's length incremented
             for &(_, _, pos_child) in &dim_info[i..] {
-                let neg_child = self.storage.point[pos_child] as usize;
-                self.storage.set_length(pos_child, dim_k, new_len);
-                self.storage.set_length(neg_child, dim_k, new_len);
+                let neg_child = point[pos_child] as usize;
+                lengths[pos_child * n + dim_k] = new_len;
+                lengths[neg_child * n + dim_k] = new_len;
             }
         }
+        self.scratch.dim_info = dim_info;
     }
 
     /// Get the volume tolerance in percentage form matching NLOPT's direct_wrap.c.
@@ -1020,7 +1471,7 @@ impl Direct {
     pub fn update_epsilon(&mut self, minf: f64) {
         if self.ieps_change == 1 {
             let d = minf.abs() * 1e-4;
-            self.eps = d.max(self.eps_fix);
+            self.eps = c_max(d, self.eps_fix);
         }
     }
 
@@ -1044,6 +1495,9 @@ impl Direct {
     /// Matches `direct_direct_()` in DIRect.c (lines 47–768), called via
     /// `direct_optimize()` in direct_wrap.c (line 43).
     ///
+    /// The run is re-runnable: all run state (counters, minimum, epsilon, lists, the
+    /// `force_stop` flag) is reset at the start and `options` is never modified.
+    ///
     /// # Algorithm Flow
     ///
     /// 1. `validate_inputs()` — input validation and epsilon setup
@@ -1066,35 +1520,63 @@ impl Direct {
     ///
     /// # Deviations from NLOPT C
     ///
-    /// - When `options.parallel_batch` is `true`, step 3c is replaced by
-    ///   `process_selected_rects_batch()` which collects all sample points
-    ///   across all selected rectangles and evaluates them in one parallel
-    ///   batch. The final results remain identical to the serial path.
-    /// - Memory uses `Vec` (growable) rather than C's fixed-size arrays, so
-    ///   `MAXFUNC` acts as an initial capacity rather than a hard limit.
+    /// - With `options.parallel`, the objective is called for the points of a rectangle (or,
+    ///   with `options.parallel_batch`, of all selected rectangles of an iteration) concurrently,
+    ///   in no fixed order. For a pure objective the run is identical to the serial run (same
+    ///   `x`, `f`, `nfev`, return code, iterations), including the capacity exits; only a stop
+    ///   request raised by the objective or `max_time` expiring during a concurrent evaluation
+    ///   ends the run at a timing-dependent rectangle. With `parallel_batch`, step 3c is
+    ///   `process_selected_rects_batch()`.
+    /// - A callback (not part of C) may stop the run after an iteration that found a new
+    ///   minimum.
     ///
     /// # Callback
     ///
-    /// If provided, the callback is called after each iteration with the current
-    /// best point and value. If the callback returns `true`, optimization stops
-    /// with `ForcedStop`.
+    /// If provided, the callback is called after every iteration that improved the best point
+    /// (before the termination tests), with the current best point and value. If the callback
+    /// returns `true`, optimization stops with `ForcedStop`.
     ///
     /// # Returns
     ///
     /// `DirectResult` containing the best point, function value, evaluation count,
-    /// iteration count, and termination reason.
+    /// iteration count, and termination reason. C's error exits `-4`/`-6` are results with
+    /// the corresponding `return_code`, exactly like `direct_optimize()` returns them.
     pub fn minimize(
         &mut self,
         callback: Option<&CallbackFn>,
-    ) -> Result<crate::types::DirectResult> {
-        use crate::error::DirectReturnCode;
-        use std::time::Instant;
+    ) -> Result<DirectResult> {
+        // Reset run state (a Direct can be minimised repeatedly)
+        self.force_stop.store(false, Ordering::Relaxed);
+        self.nfev = 0;
+        self.nit = 0;
+        self.evals = 0;
+        self.minf = f64::INFINITY;
+        self.minpos = 0;
+        self.fmax = 0.0;
+        self.ifeasible_f = 0;
+        self.iinfeasible = 0;
+        self.actmaxdeep = 0;
+        self.last_x_slot = 0;
+        self.last_x_evaluated = false;
+        self.run_start = self.start_seconds.unwrap_or_else(seconds);
 
-        let start_time = Instant::now();
-
-        // Step 1: Validate inputs (matching direct_dirheader_)
+        // Validate inputs (matching direct_dirheader_)
         self.validate_inputs()?;
 
+        let (exit, numfunc) = self.run(callback)?;
+        self.nfev = numfunc;
+
+        let x = if exit.scratch_x {
+            self.scratch_x()
+        } else {
+            self.x_from_minpos()
+        };
+        Ok(DirectResult::new(x, self.minf, numfunc, self.nit, exit.code))
+    }
+
+    /// The body of `direct_direct_()` after the header: returns how the run ended and C's
+    /// `numfunc` at that moment.
+    fn run(&mut self, callback: Option<&CallbackFn>) -> Result<(Exit, usize)> {
         let jones = self.jones();
         let algmethod = jones; // algmethod=0 → Original, =1 → Gablonsky
 
@@ -1105,37 +1587,39 @@ impl Direct {
             self.options.fglobal.abs()
         };
 
-        // Save maxf budget for infeasible extension (DIRect.c lines 387-389)
-        let oldmaxf = self.options.max_feval;
+        // DIRect.c lines 78-80: `if (*maxf <= 0) *maxf = MAXFUNC - 1000;`
+        // Save the budget for the no-feasible-point extension (lines 387-389)
+        let maxf: i64 = if self.options.max_feval == 0 {
+            self.storage.maxfunc as i64 - 1000
+        } else {
+            self.options.max_feval as i64
+        };
+        let oldmaxf = maxf;
+        let mut maxf_cur = maxf;
         let mut increase = false;
 
-        // Compute max iteration count (DIRect.c line 60: maxt)
-        let maxt = if self.options.max_iter == 0 {
-            // NLOPT default: use max_feval / n as a fallback, or 1000000
-            1_000_000usize
+        // DIRect.c line 82: `if (*maxt <= 0) *maxt = MAXDEEP;`
+        let maxt: usize = if self.options.max_iter == 0 {
+            self.storage.maxdeep
         } else {
             self.options.max_iter
         };
-
-        // Step 2: Initialize (matching dirinit_)
-        self.initialize()?;
-
         let mdeep = self.storage.maxdeep as i32;
+
+        // Step 2: Initialize (matching dirinit_); aborted initialisations end the run
+        if let Some(exit) = self.init_run()? {
+            return Ok((exit, self.nfev));
+        }
         let mut numfunc = self.nfev;
 
         // Create PotentiallyOptimal selection buffer
-        let mut po = crate::storage::PotentiallyOptimal::new(
-            crate::storage::PotentiallyOptimal::DEFAULT_MAX_DIV,
-        );
+        let mut po = PotentiallyOptimal::lazy(PotentiallyOptimal::DEFAULT_MAX_DIV);
 
         // Get tolerance thresholds in NLOPT percentage form
         let volper = self.volume_reltol_pct();
         let sigmaper = self.sigma_reltol_pct();
         let fglper = self.fglobal_reltol_pct();
         let epsabs = self.options.magic_eps_abs;
-
-        // Return code (matches NLOPT's ierror)
-        let mut return_code: Option<DirectReturnCode> = None;
 
         // Step 3: Main loop (DIRect.c lines 448-449: i__1 = *maxt; for (t = tstart; t <= i__1; ++t))
         // tstart=2, loop goes from t=2 to t=maxt inclusive
@@ -1144,6 +1628,15 @@ impl Direct {
 
             // 3a. Select potentially optimal rectangles (dirchoose_)
             // NOTE: NLOPT passes MAXDEEP (maximum possible depth), not actmaxdeep
+            //
+            // `select` appends the list at depth -1 (`anchor[-1]` in C, `anchor[0]` here) when it
+            // is not empty, a row that would be number `MAXDIV + 1` if `MAXDIV` rectangles were
+            // already selected (C: an out-of-bounds write, undefined). That cannot happen in a
+            // run: nothing ever fills the list, because every insertion (`insert_into_list`,
+            // `resort`, `replace_infeasible`) goes to `anchor[level + 1]` with `level >= 0` (a
+            // minimum of length indices, which only ever grow from 0). Checked here in debug
+            // builds, and by `test_list_at_depth_minus_one_stays_empty`.
+            debug_assert_eq!(self.storage.anchor[0], 0, "the list at depth -1 is never filled");
             po.select(
                 &self.storage,
                 self.storage.maxdeep as i32,
@@ -1153,16 +1646,15 @@ impl Direct {
                 self.ifeasible_f,
                 jones,
             );
+            if po.overflow {
+                // C writes outside `s` / reads uninitialised `levels` here (undefined)
+                return Ok((Exit::l100(DirectReturnCode::CapacityExceeded), numfunc));
+            }
 
             // 3b. Double insert for Jones Original (algmethod=0)
-            // (DIRect.c lines 467-480)
-            if algmethod == 0 {
-                if let Err(_code) = po.double_insert(&self.storage) {
-                    return Err(DirectError::DirectCode(
-                        -6,
-                        "Capacity of selection array S reached in DIRDoubleInsert".into(),
-                    ));
-                }
+            // (DIRect.c lines 467-480): -6 leaves via `goto cleanup` (scratch x)
+            if algmethod == 0 && po.double_insert(&self.storage).is_err() {
+                return Ok((Exit::cleanup(DirectReturnCode::CapacityExceeded), numfunc));
             }
 
             // Trace: log selected rectangles for this iteration
@@ -1184,126 +1676,20 @@ impl Direct {
 
             let oldpos = self.minpos;
 
-            // 3c. Process selected rectangles
-            // When parallel_batch is enabled, evaluate all sample points in one batch.
-            // Otherwise, process each rectangle sequentially (matching NLOPT C).
-            if self.options.parallel && self.options.parallel_batch {
-                // Batch parallel path: collect all sample points, evaluate in one batch
-                let batch_code = self.process_selected_rects_batch(&po, mdeep, &start_time)?;
-                if let Some(code) = batch_code {
-                    return_code = Some(code);
-                }
-                // Update numfunc from nfev (batch path updates nfev directly)
-                numfunc = self.nfev;
+            // 3c. Process selected rectangles (DIRect.c lines 487-607).
+            // With `parallel_batch` the sample points of all selected rectangles are evaluated
+            // in one parallel batch and applied in the serial order; otherwise each rectangle
+            // is processed in turn, as C does. Both give the same results.
+            let exit = if self.options.parallel && self.options.parallel_batch {
+                self.process_selected_rects_batch(&po, mdeep, &mut numfunc)?
             } else {
-                // Sequential path (DIRect.c lines 487-607)
-                let maxpos = po.count;
-                for j in 0..maxpos {
-                    let actdeep = po.rect_levels[j];
-                    let help = po.indices[j];
-
-                    // Skip if this slot was eliminated (0 = empty)
-                    if help <= 0 {
-                        continue;
-                    }
-
-                    let help_idx = help as usize;
-
-                    // Compute delta for sampling (DIRect.c lines 501-503)
-                    let actdeep_div = self.storage.get_max_deep(help_idx);
-                    let delta = self.storage.thirds[(actdeep_div + 1) as usize];
-
-                    // Check max depth (DIRect.c lines 510-515)
-                    if actdeep + 1 >= mdeep {
-                        return_code = Some(DirectReturnCode::OutOfMemory);
-                        break;
-                    }
-
-                    // Update actmaxdeep (DIRect.c line 517)
-                    self.actmaxdeep = self.actmaxdeep.max(actdeep);
-
-                    // Remove rectangle from anchor list (DIRect.c lines 518-528)
-                    self.storage.remove_from_list_at_depth(help_idx, actdeep);
-
-                    // Handle infeasible depth: if actdeep < 0, read from f-value
-                    // (DIRect.c lines 529-531)
-                    let _actdeep_for_division = if actdeep < 0 {
-                        self.storage.f_val(help_idx) as i32
-                    } else {
-                        actdeep
-                    };
-
-                    // Get longest dimensions (DIRect.c line 536)
-                    let (arrayi, maxi) = self.storage.get_longest_dims(help_idx);
-
-                    // Sample new points (DIRect.c lines 542-551)
-                    let new_start = self.sample_points(help_idx, &arrayi, delta)?;
-
-                    // Evaluate sample points (DIRect.c lines 556-568)
-                    self.evaluate_sample_points(new_start, maxi)?;
-
-                    // Trace: log sample points and f-values
-                    #[cfg(feature = "trace")]
-                    {
-                        let mut pos = new_start;
-                        for k in 0..maxi {
-                            let dim_1based = arrayi[k];
-                            let pos_idx = pos;
-                            let pos_f = self.storage.f_val(pos_idx);
-                            let neg_idx = self.storage.point[pos_idx] as usize;
-                            let neg_f = self.storage.f_val(neg_idx);
-                            trace_write!(self.tracer, "TRACE SAMPLE rect={} dim={} pos_idx={} pos_f={:.17e} neg_idx={} neg_f={:.17e}",
-                                help_idx, dim_1based, pos_idx, pos_f, neg_idx, neg_f);
-                            pos = self.storage.point[neg_idx] as usize;
-                        }
-                    }
-
-                    // Check force_stop (DIRect.c lines 569-572)
-                    if self.force_stop.load(Ordering::Relaxed) {
-                        return_code = Some(DirectReturnCode::ForcedStop);
-                        break;
-                    }
-
-                    // Check max time (DIRect.c lines 573-576)
-                    if self.options.max_time > 0.0
-                        && start_time.elapsed().as_secs_f64() >= self.options.max_time
-                    {
-                        return_code = Some(DirectReturnCode::MaxTimeExceeded);
-                        break;
-                    }
-
-                    // Divide the rectangle (DIRect.c lines 581-583)
-                    self.divide_rectangle(new_start, actdeep_div, help_idx, &arrayi, maxi);
-
-                    // Insert new rects into sorted lists (DIRect.c lines 588-590)
-                    let mut start_chain = new_start as i32;
-                    self.storage
-                        .insert_into_list(&mut start_chain, maxi, help_idx, jones);
-
-                    // Trace: log division result
-                    #[cfg(feature = "trace")]
-                    {
-                        let lengths_str: String = (0..self.dim)
-                            .map(|d| self.storage.length(help_idx, d).to_string())
-                            .collect::<Vec<_>>()
-                            .join(",");
-                        trace_write!(self.tracer, "TRACE DIVIDE rect={} maxi={} dims=[{}] lengths_after=[{}]",
-                            help_idx, maxi,
-                            arrayi[..maxi].iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","),
-                            lengths_str);
-                    }
-
-                    // Update function evaluation count (DIRect.c lines 595-596)
-                    numfunc += 2 * maxi;
-                }
+                self.process_selected_rects(&po, 0, mdeep, jones, &mut numfunc)?
+            };
+            if let Some(exit) = exit {
+                return Ok((exit, numfunc));
             }
 
-            // Break out if we got a return code during rectangle processing
-            if return_code.is_some() {
-                break;
-            }
-
-            // Update nfev from numfunc
+            // Keep the public counter at C's numfunc between iterations
             self.nfev = numfunc;
 
             // Trace: log end of iteration
@@ -1311,7 +1697,7 @@ impl Direct {
             trace_write!(self.tracer, "TRACE ENDITER t={} minf={:.17e} minpos={} nfev={}",
                 t, self.minf, self.minpos, self.nfev);
 
-            // Call callback if provided
+            // Call callback if provided (not part of the C code)
             if let Some(cb) = callback {
                 if oldpos < self.minpos {
                     // New minimum found — extract current best point
@@ -1323,104 +1709,70 @@ impl Direct {
 
                     if cb(&x_actual, self.minf, self.nfev, self.nit) {
                         self.force_stop.store(true, Ordering::Relaxed);
-                        return_code = Some(DirectReturnCode::ForcedStop);
-                        break;
+                        return Ok((Exit::l100(DirectReturnCode::ForcedStop), numfunc));
                     }
                 }
             }
 
             // ── Termination checks (DIRect.c lines 613-668) ──
 
-            // Volume tolerance check (DIRect.c lines 613-626)
-            // Use jones=0 to get level for volume check
-            let level_for_vol =
-                self.storage.get_level(self.minpos, 0) as usize;
-            let vol_delta = self.storage.thirds[level_for_vol] * 100.0;
-            if volper > 0.0 && vol_delta <= volper {
-                return_code = Some(DirectReturnCode::VolTol);
-                break;
+            // Volume tolerance check (DIRect.c lines 615-630):
+            // level with jones = 0, delta = thirds[level] * 100. `thirds` has MAXDEEP + 1 entries.
+            let level_for_vol = self.storage.get_level(self.minpos, 0) as usize;
+            let Some(&third) = self.storage.thirds.get(level_for_vol) else {
+                return Ok((Exit::l100(DirectReturnCode::CapacityExceeded), numfunc));
+            };
+            let vol_delta = third * 100.0;
+            if vol_delta <= volper {
+                return Ok((Exit::l100(DirectReturnCode::VolTol), numfunc));
             }
 
-            // Sigma tolerance check (DIRect.c lines 631-640)
-            let level_for_sigma =
-                self.storage.get_level(self.minpos, jones) as usize;
+            // Sigma tolerance check (DIRect.c lines 636-644)
+            let level_for_sigma = self.storage.get_level(self.minpos, jones) as usize;
+            if level_for_sigma >= self.storage.levels_defined {
+                return Ok((Exit::l100(DirectReturnCode::CapacityExceeded), numfunc));
+            }
             let sigma_delta = self.storage.levels[level_for_sigma];
-            if sigmaper > 0.0 && sigma_delta <= sigmaper {
-                return_code = Some(DirectReturnCode::SigmaTol);
-                break;
+            if sigma_delta <= sigmaper {
+                return Ok((Exit::l100(DirectReturnCode::SigmaTol), numfunc));
             }
 
-            // fglobal tolerance check (DIRect.c lines 645-652)
-            if self.options.fglobal != DIRECT_UNKNOWN_FGLOBAL
-                && fglper > 0.0
-                && (self.minf - self.options.fglobal) * 100.0 / divfactor <= fglper
-            {
-                return_code = Some(DirectReturnCode::GlobalFound);
-                break;
+            // fglobal tolerance check (DIRect.c lines 650-655): unconditional, exactly like C
+            // (with `fglobal == -HUGE_VAL` the quotient is NaN and the test is false; with a
+            // known `fglobal` and `fglobal_reltol == 0` it stops as soon as `minf <= fglobal`).
+            if (self.minf - self.options.fglobal) * 100.0 / divfactor <= fglper {
+                return Ok((Exit::l100(DirectReturnCode::GlobalFound), numfunc));
             }
 
-            // Replace infeasible points (DIRect.c lines 657-661)
+            // Replace infeasible points (DIRect.c lines 662-666)
             if self.iinfeasible > 0 {
                 self.storage.replace_infeasible(&self.xs1, &self.xs2, self.fmax, jones);
             }
 
-            // Epsilon update using Jones formula (DIRect.c lines 666-670)
+            // Epsilon update using Jones formula (DIRect.c lines 671-675)
             self.update_epsilon(self.minf);
 
-            // Infeasible budget extension (DIRect.c lines 678-694)
+            // Infeasible budget extension (DIRect.c lines 684-692)
             if increase {
-                if self.options.max_feval > 0 {
-                    self.options.max_feval = numfunc + oldmaxf;
-                }
+                maxf_cur = numfunc as i64 + oldmaxf;
                 if self.ifeasible_f == 0 {
                     increase = false;
                 }
             }
 
-            // Max function evaluations check (DIRect.c lines 700-713)
-            if self.options.max_feval > 0 && numfunc > self.options.max_feval {
+            // Max function evaluations check (DIRect.c lines 699-713)
+            if numfunc as i64 > maxf_cur {
                 if self.ifeasible_f == 0 {
-                    return_code = Some(DirectReturnCode::MaxFevalExceeded);
-                    break;
+                    return Ok((Exit::l100(DirectReturnCode::MaxFevalExceeded), numfunc));
                 } else {
                     increase = true;
-                    if oldmaxf > 0 {
-                        self.options.max_feval = numfunc + oldmaxf;
-                    }
+                    maxf_cur = numfunc as i64 + oldmaxf;
                 }
-            }
-
-            // Max time check at end of iteration
-            if self.options.max_time > 0.0
-                && start_time.elapsed().as_secs_f64() >= self.options.max_time
-            {
-                return_code = Some(DirectReturnCode::MaxTimeExceeded);
-                break;
             }
         }
 
-        // If loop finished without a return code, it's maxiter exceeded
-        // (DIRect.c line 720)
-        let return_code = return_code.unwrap_or(DirectReturnCode::MaxIterExceeded);
-
-        // Step 4: Extract best point (DIRect.c lines 732-735)
-        // C formula: x[i] = c[minpos,i] * l[i] + l[i] * u[i]
-        // where l[i]=xs1[i] and u[i]=xs2[i] after dirpreprc_ aliasing.
-        // This differs in floating-point order from to_actual's (c+xs2)*xs1.
-        let x_actual: Vec<f64> = (0..self.dim)
-            .map(|i| {
-                let c = self.storage.center(self.minpos, i);
-                c * self.xs1[i] + self.xs1[i] * self.xs2[i]
-            })
-            .collect();
-
-        Ok(crate::types::DirectResult::new(
-            x_actual,
-            self.minf,
-            self.nfev,
-            self.nit,
-            return_code,
-        ))
+        // The loop finished without a return code: maxT iterations (DIRect.c line 724)
+        Ok((Exit::l100(DirectReturnCode::MaxIterExceeded), numfunc))
     }
 }
 
@@ -2346,7 +2698,7 @@ mod tests {
 
     #[test]
     fn test_evaluate_sample_points_fmax_tracking() {
-        let mut d = make_initialized_sphere(2, false);
+        let d = make_initialized_sphere(2, false);
         let fmax_after_init = d.fmax;
 
         // For sphere on [-5,5]^2, initial sample points at ± 1/3 from center
@@ -3256,7 +3608,7 @@ mod tests {
         let mut d_parallel = Direct::new(sphere, &bounds, options_parallel).unwrap();
         let result_parallel = d_parallel.minimize(None).unwrap();
 
-        // Both should produce valid results (may differ in exact values due to parallel eval order)
+        // Both succeed (the exact equality with the serial run is checked by the G2 tests)
         assert!(result_serial.success);
         assert!(result_parallel.success);
         assert!(result_serial.fun < 1.0);
@@ -3364,7 +3716,7 @@ mod tests {
 
         assert!(result_serial.success);
         assert!(result_batch.success);
-        // Both should find a good solution (may differ due to evaluation order)
+        // Both find a good solution (the exact equality with the serial run is checked by the G2 tests)
         assert!(result_serial.fun < 0.5, "serial f={}", result_serial.fun);
         assert!(result_batch.fun < 0.5, "batch f={}", result_batch.fun);
     }
@@ -3446,6 +3798,32 @@ mod tests {
 
         assert!(result.success);
         assert!(result.fun < 1.0, "batch with infeasible f={}", result.fun);
+    }
+
+    /// `PotentiallyOptimal::select` appends the list at depth -1 (C: `anchor[-1]`) to its
+    /// selection, which could overflow `MAXDIV`. Nothing ever fills that list, whatever the
+    /// objective returns (hidden constraints, infinities, NaN everywhere), so the append, and with
+    /// it that overflow, is out of reach of a run (see the comment at the `select` call).
+    #[test]
+    fn test_list_at_depth_minus_one_stays_empty() {
+        let objectives: [(&str, fn(&[f64]) -> f64); 4] = [
+            ("nan half-space", |x| if x[0] < 0.0 { f64::NAN } else { x[0] * x[0] + x[1] * x[1] }),
+            ("nan outside a disc", |x| if x[0] * x[0] + x[1] * x[1] > 9.0 { f64::NAN } else { (x[0] - 1.0).powi(2) + x[1] * x[1] }),
+            ("+inf and nan mixed", |x| if x[0] < -1.0 { f64::INFINITY } else if x[1] < -1.0 { f64::NAN } else { x[0] + 2.0 * x[1] }),
+            ("nan everywhere", |_| f64::NAN),
+        ];
+        let bounds = vec![(-5.0, 5.0); 2];
+        for engine in [Engine::Reference, Engine::Fast] {
+            for algorithm in [DirectAlgorithm::GablonskyOriginal, DirectAlgorithm::GablonskyLocallyBiased] {
+                for (name, f) in objectives {
+                    let opts = DirectOptions { max_feval: 600, parallel: false, algorithm, engine, ..Default::default() };
+                    let mut d = Direct::new(f, &bounds, opts).unwrap();
+                    let _ = d.minimize(None); // the exit code does not matter here
+                    assert!(d.iinfeasible >= 1, "{name}: the run met no infeasible point");
+                    assert_eq!(d.storage.anchor[0], 0, "{name}, {algorithm:?}, {engine:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -3611,5 +3989,125 @@ mod tests {
             .unwrap();
         assert!(result.success);
         assert!(result.fun < 1.0);
+    }
+
+    // ──────────────────────────────────────────────────────────────────
+    // Fidelity / re-runnability (Phase 1)
+    // ──────────────────────────────────────────────────────────────────
+
+    fn sphere_fn(x: &[f64]) -> f64 {
+        x.iter().map(|xi| xi * xi).sum()
+    }
+
+    fn result_bits(r: &DirectResult) -> (Vec<u64>, u64, usize, usize, DirectReturnCode) {
+        (
+            r.x.iter().map(|v| v.to_bits()).collect(),
+            r.fun.to_bits(),
+            r.nfev,
+            r.nit,
+            r.return_code,
+        )
+    }
+
+    #[test]
+    fn test_minimize_is_rerunnable_and_leaves_options_alone() {
+        let bounds = vec![(-5.0, 5.0); 3];
+        let options = DirectOptions { max_feval: 0, max_iter: 0, volume_reltol: 1e-9, ..Default::default() };
+        let mut d = Direct::new(sphere_fn, &bounds, options.clone()).unwrap();
+        let first = d.minimize(None).unwrap();
+        assert_eq!(d.options.max_feval, options.max_feval, "options must not be mutated");
+        assert_eq!(d.options.max_iter, options.max_iter);
+        let second = d.minimize(None).unwrap();
+        assert_eq!(result_bits(&first), result_bits(&second));
+
+        // A fresh optimizer agrees too
+        let mut fresh = Direct::new(sphere_fn, &bounds, options).unwrap();
+        assert_eq!(result_bits(&first), result_bits(&fresh.minimize(None).unwrap()));
+    }
+
+    #[test]
+    fn test_minimize_clears_force_stop() {
+        let bounds = vec![(-5.0, 5.0); 2];
+        let options = DirectOptions { max_feval: 300, ..Default::default() };
+        let mut d = Direct::new(|x: &[f64]| x.iter().map(|v| (v - 1.3) * (v - 1.3)).sum(), &bounds, options).unwrap();
+        let reference = d.minimize(None).unwrap();
+
+        // A pre-set flag is cleared at the start of the run
+        d.force_stop.store(true, Ordering::Relaxed);
+        assert_eq!(result_bits(&d.minimize(None).unwrap()), result_bits(&reference));
+
+        // A run ended by force_stop does not poison the next one
+        let stop = |_: &[f64], _: f64, _: usize, _: usize| true;
+        let stopped = d.minimize(Some(&stop)).unwrap();
+        assert_eq!(stopped.return_code, DirectReturnCode::ForcedStop);
+        assert_eq!(result_bits(&d.minimize(None).unwrap()), result_bits(&reference));
+    }
+
+    #[test]
+    fn test_fglobal_with_zero_reltol_stops_unconditionally() {
+        // C: (minf - fglobal) * 100 / divfactor <= fglobal_reltol * 100, with no `reltol > 0` guard.
+        let bounds = vec![(-5.0, 5.0); 2];
+        let options = DirectOptions { max_feval: 5000, fglobal: 0.0, fglobal_reltol: 0.0, ..Default::default() };
+        let mut d = Direct::new(sphere_fn, &bounds, options).unwrap();
+        let r = d.minimize(None).unwrap();
+        assert_eq!(r.return_code, DirectReturnCode::GlobalFound);
+        assert_eq!(r.fun, 0.0);
+    }
+
+    #[test]
+    fn test_unset_max_iter_follows_c_maxt_rule() {
+        // C: maxt <= 0 => MAXDEEP = MAXFUNC/5 = (3000 + 1000 + 1500) / 5 = 1100 iterations.
+        // A constant objective never meets another criterion within 3000 evaluations.
+        let options = DirectOptions { max_feval: 3000, ..Default::default() };
+        let mut d = Direct::new(|_: &[f64]| 1.0, &vec![(-1.0, 1.0)], options).unwrap();
+        let r = d.minimize(None).unwrap();
+        assert_eq!(r.return_code, DirectReturnCode::MaxIterExceeded);
+        assert_eq!(r.nit, 1099);
+    }
+
+    #[test]
+    fn test_c_error_exits_are_results_with_scratch_x() {
+        // 2n+1 = 1201 slots do not fit into MAXFUNC = 100 + 1000 + 50: C code -4, scratch x.
+        let n = 600;
+        let bounds = vec![(-5.0, 5.0); n];
+        let options = DirectOptions { max_feval: 100, ..Default::default() };
+        let mut d = Direct::new(|_: &[f64]| 3.0, &bounds, options).unwrap();
+        let r = d.minimize(None).unwrap();
+        assert_eq!(r.return_code, DirectReturnCode::SamplePointsFailed);
+        assert!(!r.success);
+        assert_eq!(r.nfev, 1);
+        assert_eq!(r.fun, 3.0);
+        // scratch x = centre after dirinfcn_'s unscale/rescale round trip, here exactly 0.5
+        assert_eq!(r.x.len(), n);
+    }
+
+    /// The result does not depend on how much of the slot arrays is materialised up front.
+    #[test]
+    fn test_materialising_all_slots_first_changes_nothing() {
+        for algorithm in [DirectAlgorithm::GablonskyLocallyBiased, DirectAlgorithm::GablonskyOriginal] {
+            for engine in [Engine::Reference, Engine::Fast] {
+                let options = DirectOptions { max_feval: 400, magic_eps: 1e-4, algorithm, engine, ..Default::default() };
+                let bounds = vec![(-2.0, 3.0); 3];
+                let mut lazy = Direct::new(sphere_fn, &bounds, options.clone()).unwrap();
+                let a = lazy.minimize(None).unwrap();
+                let mut eager = Direct::new(sphere_fn, &bounds, options).unwrap();
+                eager.storage.materialise_all();
+                let b = eager.minimize(None).unwrap();
+                assert_eq!(result_bits(&a), result_bits(&b), "{algorithm:?} {engine:?}");
+                // a second run on the same (now materialised) storage too
+                let c = lazy.minimize(None).unwrap();
+                assert_eq!(result_bits(&a), result_bits(&c), "{algorithm:?} {engine:?} rerun");
+            }
+        }
+    }
+
+    #[test]
+    fn test_all_maxfunc_slots_are_usable() {
+        // Exactly MAXFUNC slots: 1 (centre) + 2n fit for the smallest MAXFUNC that holds them.
+        // n = 3 with max_feval = 1: MAXFUNC = 1 + 1000 + 0 = 1001; the run must not fail with -4.
+        let options = DirectOptions { max_feval: 1, ..Default::default() };
+        let mut d = Direct::new(sphere_fn, &vec![(-1.0, 1.0); 3], options).unwrap();
+        let r = d.minimize(None).unwrap();
+        assert_eq!(r.return_code, DirectReturnCode::MaxFevalExceeded);
     }
 }

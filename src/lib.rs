@@ -1,7 +1,14 @@
 //! # DIRECT-NLOPT-RS: NLOPT DIRECT/DIRECT-L Global Optimization in Rust
 //!
-//! A faithful Rust-native implementation of the NLOPT DIRECT (DIviding RECTangles)
-//! and DIRECT-L global optimization algorithms, with optional rayon parallelization.
+//! A Rust implementation of **both** of NLopt's DIRECT (DIviding RECTangles) code bases, with
+//! optional rayon parallelization. In serial runs the results are bit-identical to the pinned
+//! NLopt C reference for both [`Engine`]s: the same points are passed to the objective in the
+//! same order, and `x`, `fun`, `nfev` and the return code are equal bit for bit. Parallel runs
+//! return the same results as serial ones. The extensions that NLopt does not have are either
+//! opt-in (parallel evaluation, callbacks, constraints, `max_iter` and a positive
+//! `fglobal_reltol` on CDirect) or automatic in the public API (CDirect NaN as a hidden
+//! constraint, elimination of fixed dimensions, `Err(InvalidBounds)` for non-finite bounds); they
+//! are listed in the README and in `DIFFERENCES.md`.
 //!
 //! ## Overview
 //!
@@ -10,17 +17,14 @@
 //! evaluating the objective at their centers. It does not require gradients,
 //! smoothness, or convexity — only a bounded search domain.
 //!
-//! This crate is a 100% faithful port of **both** NLOPT DIRECT implementations,
-//! ensuring identical results (in serial mode) to the original NLOPT C code:
-//!
 //! 1. **Gablonsky Fortran→C translation** (`algs/direct/`): Translated from
 //!    Gablonsky's original Fortran code by Steven G. Johnson. Uses Struct-of-Arrays
 //!    (SoA) layout with linked lists. Supports `DIRECT_ORIGINAL` (Jones 1993) and
-//!    `DIRECT_GABLONSKY` (Gablonsky 2001, locally-biased).
+//!    `DIRECT_GABLONSKY` (Gablonsky 2001, locally-biased). Module [`direct`] / [`storage`].
 //!
 //! 2. **SGJ C re-implementation** (`algs/cdirect/`): From-scratch C implementation
 //!    by Steven G. Johnson using red-black trees. Supports DIRECT, DIRECT-L,
-//!    randomized variants, and unscaled coordinate modes.
+//!    randomized variants, and unscaled coordinate modes. Module [`cdirect`].
 //!
 //! ## Quick Start
 //!
@@ -57,47 +61,85 @@
 //! | [`DirectAlgorithm::Original`] | `GN_DIRECT` | CDirect | Jones' original DIRECT (1993) |
 //! | [`DirectAlgorithm::LocallyBiased`] | `GN_DIRECT_L` | CDirect | DIRECT-L, locally biased (default) |
 //! | [`DirectAlgorithm::Randomized`] | `GN_DIRECT_L_RAND` | CDirect | DIRECT-L with randomized tie-breaking |
-//! | [`DirectAlgorithm::OriginalUnscaled`] | `GN_DIRECT_NOSCAL` | CDirect | Original, unscaled coordinates |
+//! | [`DirectAlgorithm::OriginalUnscaled`] | `GN_DIRECT_NOSCAL` † | CDirect | Original, unscaled coordinates |
 //! | [`DirectAlgorithm::LocallyBiasedUnscaled`] | `GN_DIRECT_L_NOSCAL` | CDirect | DIRECT-L, unscaled |
-//! | [`DirectAlgorithm::LocallyBiasedRandomizedUnscaled`] | `GN_DIRECT_L_RAND_NOSCAL` | CDirect | DIRECT-L randomized, unscaled |
+//! | [`DirectAlgorithm::LocallyBiasedRandomizedUnscaled`] | `GN_DIRECT_L_RAND_NOSCAL` † | CDirect | DIRECT-L randomized, unscaled |
 //! | [`DirectAlgorithm::GablonskyOriginal`] | `GN_ORIG_DIRECT` | Gablonsky | Jones' original via Fortran translation |
 //! | [`DirectAlgorithm::GablonskyLocallyBiased`] | `GN_ORIG_DIRECT_L` | Gablonsky | DIRECT-L via Fortran translation |
 //!
-//! The **CDirect** backend uses a BTreeMap (red-black tree equivalent) for rectangle
-//! storage, while the **Gablonsky** backend uses SoA arrays with linked lists, matching
-//! NLOPT's two internal implementations exactly.
+//! † These two run `cdirect_unscaled` with the intended `which_alg` (0 / 16); `nlopt_optimize` runs
+//! DIRECT-L unscaled for all `*_NOSCAL` names (NLopt dispatch bug; see [`DirectAlgorithm`] and
+//! `DIFFERENCES.md`).
+//!
+//! The randomized variants draw from a private MT19937 generator seeded with
+//! [`DirectOptions::seed`] (default 5489), so a run is reproducible.
+//!
+//! ## Engines
+//!
+//! [`DirectOptions::engine`] selects the data structures behind either backend:
+//! [`Engine::Fast`] (the default) or [`Engine::Reference`], the literal port of the C code. Both
+//! return identical results; Fast is much faster on long runs. Fast keeps NLopt's behaviour by
+//! construction and falls back to the Reference algorithms where its invariants do not hold (for
+//! CDirect permanently for the rest of the run, for Gablonsky per depth list). The CDirect
+//! Reference engine keeps the rectangles in a `BTreeMap` standing in for NLopt's red-black tree;
+//! the Fast engine uses a slab plus per-diameter sorted columns. The Gablonsky backend keeps
+//! NLopt's SoA arrays and linked lists in both engines; Fast adds a positional index of the
+//! per-depth lists that are expensive to walk (short or cheap lists are walked as in C). The `cross-check` cargo feature runs Fast in lockstep with Reference and
+//! panics on the first difference (testing only; slow).
+//!
+//! ## Non-finite objective values
+//!
+//! * **Gablonsky**: NaN, `+inf` and `-inf` all mark the point as infeasible (hidden constraint);
+//!   its value is replaced from nearby feasible points (`dirreplaceinf_`).
+//! * **CDirect**: `±inf` are ordinary values, stored as returned (NLopt's behaviour; `-inf` can
+//!   become the minimum). NaN is treated as a hidden constraint (an extension: NLopt's tree
+//!   comparator is not a strict weak order on NaN).
 //!
 //! ## Parallelization
 //!
-//! Function evaluations can be parallelized using [rayon](https://docs.rs/rayon).
-//! Parallelization is available for **all algorithm variants**:
+//! Function evaluations can be parallelized using [rayon](https://docs.rs/rayon) for **all
+//! algorithm variants**. For a pure objective the result is **bit-identical to the serial run**
+//! (`x`, `fun`, `nfev`, `nit`, return code, callback sequence), including `parallel_batch` and
+//! the Gablonsky capacity exits (`-4`, `-6`); only the order of the objective calls differs.
 //!
-//! - **Gablonsky backend** (`GablonskyOriginal`, `GablonskyLocallyBiased`):
-//!   Per-rectangle and batch-across-rectangle parallel evaluation.
-//! - **CDirect backend** (`Original`, `LocallyBiased`, `Randomized`, and their
-//!   `Unscaled` variants): Batch parallel evaluation across all potentially-optimal
-//!   rectangles per iteration using a collect→parallel-eval→apply pattern.
+//! - **Gablonsky backend** (`GablonskyOriginal`, `GablonskyLocallyBiased`): `parallel` evaluates
+//!   the sample points of one rectangle concurrently; `parallel_batch` evaluates those of all
+//!   rectangles selected in an iteration in one batch. The results are applied rectangle by
+//!   rectangle in the serial order, so no evaluation is wasted.
+//! - **CDirect backend** (`Original`, `LocallyBiased`, `Randomized`, and their `Unscaled`
+//!   variants): the sample points of the rectangles expected to be divided in an iteration are
+//!   evaluated concurrently ahead of time and the serial algorithm is then replayed on those
+//!   values. Values the replay does not need are discarded and not counted in `nfev`, so the
+//!   objective is called slightly more often than `nfev` says.
+//!
+//! A `max_time` that expires while a batch is being evaluated ends the run at a
+//! timing-dependent point; so does a stop that the objective itself raises through
+//! `Direct::force_stop` in the middle of a concurrent batch (low-level API). Callback stops are
+//! checked between iterations and stay deterministic.
 //!
 //! Options:
 //!
 //! - **`parallel: true`** — Enable parallel evaluation of sample points.
 //! - **`parallel_batch: true`** — Additionally batches evaluations across all selected
-//!   rectangles in an iteration (Gablonsky backend only).
+//!   rectangles in an iteration (Gablonsky backend; CDirect always works on a whole iteration
+//!   and ignores it). Needs `parallel: true`. Set it with [`DirectBuilder::parallel_batch`] or
+//!   through [`DirectOptions`].
 //! - **`min_parallel_evals`** — Threshold below which the serial path is used even when
-//!   `parallel` is `true`. Default: 4 (avoids overhead for 1D/2D problems).
-//! - **Serial mode (`parallel: false`)** — Produces results **bit-identical** to NLOPT C.
+//!   `parallel` is `true`. Default: 4.
+//! - **Serial mode (`parallel: false`)** — evaluation order identical to NLOPT C.
 //!
 //! ## Termination Criteria
 //!
-//! Multiple stopping conditions are supported, matching NLOPT:
+//! Matching NLOPT:
 //!
-//! - `max_feval` — Maximum number of function evaluations
-//! - `max_iter` — Maximum number of iterations
+//! - `max_feval` — Maximum number of function evaluations. `0`: no limit on CDirect; Gablonsky
+//!   uses C's default budget of 100 000 evaluations
+//! - `max_iter` — Maximum number of iterations (native to Gablonsky; an extension on CDirect)
 //! - `max_time` — Maximum wall-clock time (seconds)
 //! - `fglobal` / `fglobal_reltol` — Stop when known global minimum is reached
-//! - `volume_reltol` — Stop when smallest rectangle volume is below threshold
-//! - `sigma_reltol` — Stop when rectangle measure is below threshold
-//! - Callback returning `true` — Force stop with custom logic
+//! - `volume_reltol`, `sigma_reltol` — Gablonsky only: stop when the rectangle that contains the
+//!   best point is small (volume / measure)
+//! - Callback returning `true` — Force stop with custom logic ([`DirectReturnCode::ForcedStop`])
 //!
 //! ## References
 //!
@@ -115,11 +157,17 @@ pub mod storage;
 pub mod trace;
 pub mod types;
 
+// Compile and run the README's Rust code blocks as doctests without adding the README to the
+// rendered crate docs.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;
+
 // Re-export main types
 pub use cdirect::CDirect;
 pub use error::{DirectError, DirectReturnCode, Result};
 pub use types::{
-    Bounds, CallbackFn, ConstraintSet, DirectAlgorithm, DirectOptions, DirectResult,
+    Bounds, CallbackFn, ConstraintSet, DirectAlgorithm, DirectOptions, DirectResult, Engine,
     LinearConstraint, NonlinearConstraintFn, ObjectiveFn, DIRECT_UNKNOWN_FGLOBAL,
     DIRECT_UNKNOWN_FGLOBAL_RELTOL,
 };
@@ -141,7 +189,8 @@ pub use types::{
 /// - Algorithm dispatch: Gablonsky variants use `Direct`, others use `CDirect`
 ///
 /// # Arguments
-/// * `func` - Objective function: `f(x) -> f64`. Return `f64::NAN` for infeasible.
+/// * `func` - Objective function: `f(x) -> f64`. Return `f64::NAN` to mark a point infeasible
+///   (a hidden constraint on both backends; see the crate docs for how `±inf` is treated).
 /// * `bounds` - Lower and upper bounds for each dimension.
 /// * `options` - Optimizer configuration including algorithm variant.
 ///
@@ -227,73 +276,125 @@ impl DirectBuilder {
         self
     }
 
-    /// Set maximum number of function evaluations. 0 = unlimited.
+    /// Set the implementation engine (default [`Engine::Fast`]). Both engines return identical
+    /// results; see [`Engine`].
+    pub fn engine(mut self, e: Engine) -> Self {
+        self.opts.engine = e;
+        self
+    }
+
+    /// Set maximum number of function evaluations. `0`: no limit on the CDirect backend; the
+    /// Gablonsky backend then uses C's default budget of 100 000 evaluations.
+    ///
+    /// CDirect stops exactly at the limit; Gablonsky checks it once per iteration (as C does), so
+    /// `nfev` can end above it.
     pub fn max_feval(mut self, n: usize) -> Self {
         self.opts.max_feval = n;
         self
     }
 
-    /// Set maximum number of iterations. 0 = unlimited.
+    /// Set maximum number of iterations. `0`: no limit on the CDirect backend (where this is an
+    /// extension NLopt's `cdirect` does not have); the Gablonsky backend then uses C's default
+    /// cap of `MAXFUNC / 5` iterations (`MAXFUNC = max_feval + 1000 + max_feval / 2`).
     pub fn max_iter(mut self, n: usize) -> Self {
         self.opts.max_iter = n;
         self
     }
 
-    /// Set maximum wall-clock time in seconds. 0.0 = unlimited.
+    /// Set maximum wall-clock time in seconds. 0.0 = unlimited. Checked after every evaluation
+    /// (CDirect) or after every rectangle (Gablonsky).
     pub fn max_time(mut self, t: f64) -> Self {
         self.opts.max_time = t;
         self
     }
 
-    /// Set Jones' epsilon parameter for the potentially-optimal test.
+    /// Set Jones' epsilon parameter for the potentially-optimal test. A negative value selects
+    /// Jones' update formula `eps = max(1e-4 * |minf|, |magic_eps|)` (Gablonsky backend only;
+    /// CDirect uses the value as given).
     pub fn magic_eps(mut self, eps: f64) -> Self {
         self.opts.magic_eps = eps;
         self
     }
 
-    /// Set the absolute epsilon for the potentially-optimal test.
+    /// Set the absolute epsilon for the potentially-optimal test (Gablonsky backend only).
     pub fn magic_eps_abs(mut self, eps: f64) -> Self {
         self.opts.magic_eps_abs = eps;
         self
     }
 
-    /// Set the volume relative tolerance.
+    /// Set the volume relative tolerance (Gablonsky backend only; ignored by CDirect): stop when
+    /// the volume of the rectangle holding the best point is at most this fraction of the
+    /// original volume. `<= 0` disables.
     pub fn volume_reltol(mut self, tol: f64) -> Self {
         self.opts.volume_reltol = tol;
         self
     }
 
-    /// Set the sigma relative tolerance.
+    /// Set the sigma relative tolerance (Gablonsky backend only; ignored by CDirect): stop when
+    /// the measure of the rectangle holding the best point is at most `100 * tol`. `<= 0`
+    /// disables (the default is `-1.0`).
     pub fn sigma_reltol(mut self, tol: f64) -> Self {
         self.opts.sigma_reltol = tol;
         self
     }
 
-    /// Set the known global minimum and relative tolerance.
+    /// Set the known global minimum and relative tolerance. The run stops with
+    /// [`DirectReturnCode::GlobalFound`] once the best value reaches
+    /// `fglobal + reltol * |fglobal|` (`reltol` itself when `fglobal == 0`); see
+    /// [`DirectOptions::fglobal`] for the exact per-backend comparison.
+    /// [`DIRECT_UNKNOWN_FGLOBAL`] (the default) disables it.
     pub fn fglobal(mut self, fglobal: f64, reltol: f64) -> Self {
         self.opts.fglobal = fglobal;
         self.opts.fglobal_reltol = reltol;
         self
     }
 
-    /// Enable or disable parallel function evaluation.
+    /// Enable or disable parallel function evaluation. The result is bit-identical to the serial
+    /// run for a pure objective on both backends; see the crate docs. For batching across the
+    /// rectangles of an iteration, see [`parallel_batch`](Self::parallel_batch).
     pub fn parallel(mut self, enabled: bool) -> Self {
         self.opts.parallel = enabled;
         self
     }
 
+    /// Enable or disable batched parallel evaluation of all rectangles selected in an iteration
+    /// (Gablonsky backend only; CDirect ignores it). Needs `.parallel(true)`: without it this
+    /// option has no effect.
+    ///
+    /// The sample points of all rectangles selected in an iteration are evaluated in one batch
+    /// and then applied in serial order. For a pure objective the result is bit-identical to the
+    /// serial run, including the `-4` / `-6` capacity exits; only the order of the objective
+    /// calls differs. [`min_parallel_evals`](Self::min_parallel_evals) applies to the batch.
+    pub fn parallel_batch(mut self, enabled: bool) -> Self {
+        self.opts.parallel_batch = enabled;
+        self
+    }
+
     /// Set the minimum number of evaluations required to trigger parallel execution.
-    /// Below this threshold, the serial path is used even when `parallel` is `true`.
-    /// Default: 4. Set to 1 to always parallelize.
+    /// Below this threshold, the serial path is used even when `parallel` is `true`. The batch
+    /// being measured is the points of one rectangle (Gablonsky `parallel`), of one iteration
+    /// (Gablonsky `parallel_batch`) or the speculative points of an iteration (CDirect).
+    /// Default: 4. Set to 1 to always parallelize (values below 1 are raised to 1).
     pub fn min_parallel_evals(mut self, threshold: usize) -> Self {
         self.opts.min_parallel_evals = threshold.max(1);
         self
     }
 
+    /// Set the RNG seed for the randomized CDirect variants (`Randomized`,
+    /// `LocallyBiasedRandomizedUnscaled`; default 5489, MT19937's canonical seed). Equivalent to
+    /// calling NLopt's `nlopt_srand(seed)` before the run. Ignored by all other variants.
+    pub fn seed(mut self, seed: u64) -> Self {
+        self.opts.seed = seed;
+        self
+    }
+
     /// Set a callback for progress monitoring and early stopping.
     ///
-    /// The callback receives `(x_best, f_best, nfev, nit)` and returns
-    /// `true` to force stop.
+    /// The callback receives `(x_best, f_best, nfev, nit)` (`x_best` in the caller's
+    /// coordinates) and returns `true` to stop the run with
+    /// [`DirectReturnCode::ForcedStop`]. CDirect calls it after every iteration that does not end
+    /// the run; the Gablonsky backend after every iteration that improved the best point. It is
+    /// not part of NLopt's DIRECT.
     pub fn with_callback(
         mut self,
         callback: impl Fn(&[f64], f64, usize, usize) -> bool + Send + Sync + 'static,
@@ -333,8 +434,9 @@ impl DirectBuilder {
 
     /// Add a nonlinear inequality constraint: `g(x) <= 0`.
     ///
-    /// The constraint is satisfied when `g(x) <= 0`. Points where
-    /// `g(x) > 0` are marked infeasible.
+    /// The constraint is satisfied when `g(x) <= 0`. At points where `g(x) > 0` the objective is
+    /// replaced by `+inf` (see [`minimize`](Self::minimize)): infeasible for the Gablonsky
+    /// backend, an ordinary (very large) value for CDirect.
     pub fn add_nonlinear_constraint(
         mut self,
         g: impl Fn(&[f64]) -> f64 + Send + Sync + 'static,
@@ -354,16 +456,55 @@ impl DirectBuilder {
     /// (`CDirect`) for all other variants.
     ///
     /// When constraints are present, the objective function is wrapped so that
-    /// any point violating a constraint returns `f64::INFINITY`. When no
-    /// constraints are present, the original function passes through unchanged,
-    /// preserving bit-exact equivalence with NLOPT C.
+    /// any point violating a constraint returns `f64::INFINITY` (the constraints are evaluated
+    /// first; the objective is not called at such a point). When no constraints are present,
+    /// the original function passes through unchanged, preserving bit-exact equivalence with
+    /// NLOPT C.
+    ///
+    /// # Bounds validation
+    ///
+    /// Before anything else — before the objective is called and before fixed dimensions are
+    /// eliminated — every bound is checked, in dimension order, for **all eight variants**: a
+    /// NaN or infinite `lb` or `ub`, or `ub < lb`, returns [`DirectError::InvalidBounds`] with
+    /// `dim` set to the first offending dimension in the caller's numbering. (NLopt's
+    /// `nlopt_optimize()` rejects non-finite bounds for every DIRECT
+    /// algorithm; a bound pair `(inf, inf)` is therefore an error, not a fixed dimension.) The
+    /// low-level [`direct::Direct`] constructor and the C FFI keep C's `direct_optimize()`
+    /// validation, which does not check finiteness.
+    ///
+    /// # Fixed dimensions (`lb[i] == ub[i]`)
+    ///
+    /// Like NLopt's `nlopt_optimize()` (its `elimdim` wrapper, which applies to every DIRECT
+    /// variant), fixed dimensions are eliminated: the backend optimises the problem of the
+    /// remaining dimensions. The objective, the constraints and the callback still see
+    /// full-dimension points whose fixed coordinates equal the bound, and the returned `x` is
+    /// expanded back to the full dimension. If *every* dimension is fixed there is nothing to
+    /// optimise: the objective is evaluated once at the bounds and the result carries
+    /// [`DirectReturnCode::NoFreeDimensions`] (NLopt: `NLOPT_SUCCESS`; `nfev` is the one real
+    /// call, NLopt's counter stays 0). The low-level
+    /// [`direct::Direct`] constructor and the C FFI keep C's validation
+    /// and reject `lb == ub` (`CDirect`, like NLopt's `cdirect()`, accepts it natively).
     pub fn minimize(self) -> Result<DirectResult> {
+        validate_bounds(&self.bounds)?;
         let func = Self::wrap_with_constraints(self.func, self.constraints);
 
-        if self.opts.algorithm.is_gablonsky_translation() {
-            Self::run_gablonsky(func, &self.bounds, self.opts, self.callback)
+        match FixedDims::detect(&self.bounds) {
+            None => Self::run_backend(func, self.bounds, self.opts, self.callback),
+            Some(fixed) => fixed.minimize(func, &self.bounds, self.opts, self.callback),
+        }
+    }
+
+    /// Dispatch to the backend selected by `opts.algorithm`.
+    fn run_backend(
+        func: Box<ObjectiveFn>,
+        bounds: Bounds,
+        opts: DirectOptions,
+        callback: Option<Box<CallbackFn>>,
+    ) -> Result<DirectResult> {
+        if opts.algorithm.is_gablonsky_translation() {
+            Self::run_gablonsky(func, &bounds, opts, callback)
         } else {
-            Self::run_cdirect(func, self.bounds, self.opts, self.callback)
+            Self::run_cdirect(func, bounds, opts, callback)
         }
     }
 
@@ -410,7 +551,7 @@ impl DirectBuilder {
         opts: DirectOptions,
         callback: Option<Box<CallbackFn>>,
     ) -> Result<DirectResult> {
-        let mut solver = direct::Direct::new(func, bounds, opts)?;
+        let mut solver = direct::Direct::with_objective(std::sync::Arc::from(func), bounds, opts)?;
         match callback {
             Some(cb) => solver.minimize(Some(cb.as_ref())),
             None => solver.minimize(None),
@@ -424,11 +565,101 @@ impl DirectBuilder {
         opts: DirectOptions,
         callback: Option<Box<CallbackFn>>,
     ) -> Result<DirectResult> {
-        let mut solver = CDirect::new(func, bounds, opts);
+        let mut solver = CDirect::with_objective(std::sync::Arc::from(func), bounds, opts);
         if let Some(cb) = callback {
             solver = solver.with_callback(cb);
         }
         solver.minimize()
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Fixed-dimension elimination (NLopt `nlopt_optimize` / `elimdim`)
+// ──────────────────────────────────────────────────────────────────────────────
+
+/// Bounds check shared by every public entry point (`DirectBuilder::minimize`, and through it
+/// `direct_optimize` and `minimize*`), run before fixed dimensions are eliminated: all bounds
+/// must be finite (NLopt's `finite_domain()` in `nlopt_optimize()`, applied here to all eight
+/// variants) and `ub >= lb`. `lb == ub` passes (a fixed dimension). Reports the first offending
+/// dimension in the caller's numbering. Zero dimensions pass: the backends report them.
+fn validate_bounds(bounds: &Bounds) -> Result<()> {
+    for (dim, &(lb, ub)) in bounds.iter().enumerate() {
+        if !lb.is_finite() || !ub.is_finite() || ub < lb {
+            return Err(DirectError::InvalidBounds { dim });
+        }
+    }
+    Ok(())
+}
+
+/// The dimensions of a problem with `lb[i] == ub[i]` (exact comparison, like NLopt's
+/// `elimdim_dimension`), shared by the reduced objective, the callback and the result.
+struct FixedDims {
+    /// Lower bounds of the full problem: the value of every fixed coordinate.
+    lb: std::sync::Arc<[f64]>,
+    /// Indices of the free dimensions, ascending.
+    free: std::sync::Arc<[usize]>,
+}
+
+impl FixedDims {
+    /// `None` when no dimension is fixed (then nothing is wrapped: bit-exact pass-through).
+    fn detect(bounds: &Bounds) -> Option<Self> {
+        if bounds.iter().all(|&(l, u)| l != u) {
+            return None;
+        }
+        Some(Self {
+            lb: bounds.iter().map(|&(l, _)| l).collect(),
+            free: bounds
+                .iter()
+                .enumerate()
+                .filter(|(_, &(l, u))| l != u)
+                .map(|(i, _)| i)
+                .collect(),
+        })
+    }
+
+    /// Full-dimension point for the free coordinates `y` (NLopt `elimdim_func` / `elimdim_expand`).
+    fn expand(lb: &[f64], free: &[usize], y: &[f64]) -> Vec<f64> {
+        let mut x = lb.to_vec();
+        for (&i, &v) in free.iter().zip(y) {
+            x[i] = v;
+        }
+        x
+    }
+
+    fn minimize(
+        self,
+        func: Box<ObjectiveFn>,
+        bounds: &Bounds,
+        opts: DirectOptions,
+        callback: Option<Box<CallbackFn>>,
+    ) -> Result<DirectResult> {
+        // NLopt's n == 0 case (`nlopt_optimize_`): one evaluation, success.
+        if self.free.is_empty() {
+            let fun = func(&self.lb);
+            return Ok(DirectResult::new(
+                self.lb.to_vec(),
+                fun,
+                1,
+                0,
+                DirectReturnCode::NoFreeDimensions,
+            ));
+        }
+
+        let reduced_bounds: Bounds = self.free.iter().map(|&i| bounds[i]).collect();
+        let (lb, free) = (self.lb.clone(), self.free.clone());
+        let reduced_func: Box<ObjectiveFn> =
+            Box::new(move |y: &[f64]| func(&Self::expand(&lb, &free, y)));
+        let reduced_callback = callback.map(|cb| {
+            let (lb, free) = (self.lb.clone(), self.free.clone());
+            Box::new(move |y: &[f64], f: f64, nfev: usize, nit: usize| {
+                cb(&Self::expand(&lb, &free, y), f, nfev, nit)
+            }) as Box<CallbackFn>
+        });
+
+        let mut result =
+            DirectBuilder::run_backend(reduced_func, reduced_bounds, opts, reduced_callback)?;
+        result.x = Self::expand(&self.lb, &self.free, &result.x);
+        Ok(result)
     }
 }
 

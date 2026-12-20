@@ -137,17 +137,17 @@ fn run_maxfeval_comparison(
         label, maxfeval, c_nfev, rust_result.nfev
     );
     assert_eq!(
-        c_result.x[0], rust_result.x[0],
+        c_result.x[0].to_bits(), rust_result.x[0].to_bits(),
         "[{}] x[0] mismatch at maxfeval={}: C={:.15e}, Rust={:.15e}",
         label, maxfeval, c_result.x[0], rust_result.x[0]
     );
     assert_eq!(
-        c_result.x[1], rust_result.x[1],
+        c_result.x[1].to_bits(), rust_result.x[1].to_bits(),
         "[{}] x[1] mismatch at maxfeval={}: C={:.15e}, Rust={:.15e}",
         label, maxfeval, c_result.x[1], rust_result.x[1]
     );
     assert_eq!(
-        c_result.minf, rust_result.fun,
+        c_result.minf.to_bits(), rust_result.fun.to_bits(),
         "[{}] minf mismatch at maxfeval={}: C={:.15e}, Rust={:.15e}",
         label, maxfeval, c_result.minf, rust_result.fun
     );
@@ -263,7 +263,7 @@ fn test_maxfeval_monotonic_nfev_gablonsky() {
         );
         // minf should decrease (or stay same) with more evaluations
         assert!(
-            result.fun <= prev_minf + 1e-15,
+            result.fun <= prev_minf, // exact: a larger budget replays the same deterministic prefix
             "minf should decrease with more evals: prev={:.15e}, cur={:.15e} at maxfeval={}",
             prev_minf,
             result.fun,
@@ -312,7 +312,7 @@ fn test_maxfeval_monotonic_nfev_original() {
             maxfeval
         );
         assert!(
-            result.fun <= prev_minf + 1e-15,
+            result.fun <= prev_minf, // exact: a larger budget replays the same deterministic prefix
             "minf should decrease with more evals: prev={:.15e}, cur={:.15e} at maxfeval={}",
             prev_minf,
             result.fun,

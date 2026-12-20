@@ -156,13 +156,13 @@ fn run_tol_comparison(
         label, c_nfev, rust_result.nfev
     );
     assert_eq!(
-        c_result.minf, rust_result.fun,
+        c_result.minf.to_bits(), rust_result.fun.to_bits(),
         "[{}] minf mismatch: C={:.15e}, Rust={:.15e}",
         label, c_result.minf, rust_result.fun
     );
     for i in 0..dim {
         assert_eq!(
-            c_result.x[i], rust_result.x[i],
+            c_result.x[i].to_bits(), rust_result.x[i].to_bits(),
             "[{}] x[{}] mismatch: C={:.15e}, Rust={:.15e}",
             label, i, c_result.x[i], rust_result.x[i]
         );

@@ -200,9 +200,9 @@ fn test_init_lists_compare() {
     // Override sizes to match C
     r.maxfunc = maxfunc;
     r.maxdeep = maxdeep;
-    r.point = vec![0i32; maxfunc];
+    r.point = vec![0i32; maxfunc + 1]; // slots 1..=maxfunc are usable (C's MAXFUNC)
     r.anchor = vec![0i32; maxdeep + 2];
-    r.f_values = vec![0.0; maxfunc * 2];
+    r.f_values = vec![0.0; (maxfunc + 1) * 2];
     r.init_lists();
 
     // Compare anchors: all should be 0
@@ -220,11 +220,9 @@ fn test_init_lists_compare() {
     assert_eq!(c.free, r.free, "free mismatch: C={} Rust={}", c.free, r.free);
     assert_eq!(c.free, 1, "free should be 1 after init");
 
-    // Compare point[] free list chain for shared range (1..maxfunc-1).
-    // C uses 1-based slots 1..maxfunc (via --point adjustment).
-    // Rust uses 1-based slots 1..maxfunc-1 (one fewer slot due to array layout).
-    // Both form ascending chains; we verify they agree on the shared range.
-    for i in 1..maxfunc - 1 {
+    // Compare the whole point[] free list chain, slots 1..=maxfunc (C's MAXFUNC): both sides
+    // chain 1→2→...→maxfunc→0 (Rust used to stop one slot early; fixed, "F4").
+    for i in 1..=maxfunc {
         let c_point = c.get_point(i);
         let r_point = r.point[i];
         assert_eq!(
@@ -232,16 +230,8 @@ fn test_init_lists_compare() {
             "point[{}] mismatch: C={} Rust={}", i, c_point, r_point
         );
     }
+    assert_eq!(r.point[maxfunc], 0, "free list terminates with 0 at slot maxfunc");
 
-    // C free list terminates at slot maxfunc: point[maxfunc]=0
-    let c_term = c.get_point(maxfunc);
-    assert_eq!(c_term, 0, "C free list should terminate with 0 at slot maxfunc");
-
-    // Rust free list terminates at slot maxfunc-1: point[maxfunc-1]=0
-    assert_eq!(r.point[maxfunc - 1], 0, "Rust free list should terminate at slot maxfunc-1");
-
-    // Both free lists are valid chains from 1 to their respective ends.
-    // Verify C: 1→2→3→...→maxfunc→0
     let mut c_count = 0;
     let mut c_cur = c.free;
     while c_cur > 0 {
@@ -250,14 +240,13 @@ fn test_init_lists_compare() {
     }
     assert_eq!(c_count, maxfunc, "C free list should have maxfunc={} entries", maxfunc);
 
-    // Verify Rust: 1→2→3→...→(maxfunc-1)→0
     let mut r_count = 0;
     let mut r_cur = r.free;
     while r_cur > 0 {
         r_count += 1;
         r_cur = r.point[r_cur as usize];
     }
-    assert_eq!(r_count as usize, maxfunc - 1, "Rust free list should have maxfunc-1={} entries", maxfunc - 1);
+    assert_eq!(r_count as usize, maxfunc, "Rust free list should have maxfunc={} entries", maxfunc);
 
     // f_values all 0
     for i in 1..maxfunc {

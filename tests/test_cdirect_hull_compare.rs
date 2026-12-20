@@ -2,15 +2,15 @@
 #![allow(non_camel_case_types)]
 
 //! Comparative unit tests for cdirect convex_hull() and rect_diameter().
-//! Verifies that the Rust CDirect implementation produces identical results
-//! to the NLOPT C algorithms (reimplemented as standalone shim functions
-//! matching cdirect.c lines 94–112 and 261–378).
+//! The Rust functions under test are the ones CDirect itself uses
+//! (`direct_nlopt::cdirect::port::convex_hull`, `direct_nlopt::cdirect::rect_diameter`). The
+//! C side is NLopt's own `convex_hull()` / `rect_diameter()`: `nlopt-shim/nlopt_util_shim.c`
+//! `#include`s `cdirect.c` and calls its static functions, so C-side quirks are included.
 
 use std::os::raw::{c_double, c_int};
 
 // Force linking the native C library by referencing the crate.
 // Without this, rustc won't include the C objects from the rlib.
-use direct_nlopt::types::DirectOptions;
 
 // FFI declarations for shim functions compiled from nlopt_util_shim.c
 extern "C" {
@@ -52,148 +52,22 @@ fn c_convex_hull(
     hull_indices.iter().map(|&i| i as usize).collect()
 }
 
-/// Rust rect_diameter matching CDirect::rect_diameter().
+/// The Rust rect_diameter used by CDirect.
 fn rust_rect_diameter(n: usize, w: &[f64], which_diam: i32) -> f64 {
-    if which_diam == 0 {
-        let sum: f64 = w[..n].iter().map(|&wi| wi * wi).sum();
-        (sum.sqrt() * 0.5) as f32 as f64
-    } else {
-        let maxw = w[..n].iter().cloned().fold(0.0_f64, f64::max);
-        (maxw * 0.5) as f32 as f64
-    }
+    direct_nlopt::cdirect::rect_diameter(&w[..n], which_diam)
 }
 
-/// Rust convex_hull matching CDirect::convex_hull(), operating on sorted arrays
-/// instead of a BTreeMap (same algorithm).
+/// The Rust convex_hull used by CDirect, over sorted (d, f) arrays.
 fn rust_convex_hull(
     diameters: &[f64],
     f_values: &[f64],
     allow_dups: bool,
 ) -> Vec<usize> {
-    let npts = diameters.len();
-    if npts == 0 {
-        return vec![];
-    }
-
-    let xmin = diameters[0];
-    let yminmin = f_values[0];
-    let xmax = diameters[npts - 1];
-
-    let mut hull: Vec<usize> = Vec::new();
-
-    // Include initial points at (xmin, yminmin)
-    if allow_dups {
-        for i in 0..npts {
-            if diameters[i] == xmin && f_values[i] == yminmin {
-                hull.push(i);
-            } else {
-                break;
-            }
-        }
-    } else {
-        hull.push(0);
-    }
-
-    if xmin == xmax {
-        return hull;
-    }
-
-    // Find ymaxmin: minimum f among entries with d == xmax
-    let nmax_start = diameters.iter().position(|&d| d == xmax).unwrap_or(npts);
-    let ymaxmin = diameters
-        .iter()
-        .zip(f_values.iter())
-        .filter(|(&d, _)| d == xmax)
-        .map(|(_, &f)| f)
-        .fold(f64::INFINITY, f64::min);
-
-    let minslope = (ymaxmin - yminmin) / (xmax - xmin);
-
-    // Skip entries with d == xmin
-    let start_idx = diameters
-        .iter()
-        .position(|&d| d != xmin)
-        .unwrap_or(npts);
-
-    // Process entries between xmin and xmax
-    let mut i = start_idx;
-    while i < nmax_start {
-        let x = diameters[i];
-        let y = f_values[i];
-
-        // Skip if above the line from (xmin,yminmin) to (xmax,ymaxmin)
-        if y > yminmin + (x - xmin) * minslope {
-            i += 1;
-            continue;
-        }
-
-        // Performance hack: skip vertical lines
-        if !hull.is_empty() && x == diameters[hull[hull.len() - 1]] {
-            if y > f_values[hull[hull.len() - 1]] {
-                let cur_d = x;
-                while i < nmax_start && diameters[i] == cur_d {
-                    i += 1;
-                }
-                continue;
-            } else if allow_dups {
-                hull.push(i);
-                i += 1;
-                continue;
-            }
-        }
-
-        // Remove points until we make a "left turn" to i
-        while hull.len() > 1 {
-            let t1_d = diameters[hull[hull.len() - 1]];
-            let t1_f = f_values[hull[hull.len() - 1]];
-
-            let mut it2 = hull.len() as i64 - 2;
-            loop {
-                if it2 < 0 {
-                    break;
-                }
-                let t2_d_cand = diameters[hull[it2 as usize]];
-                let t2_f_cand = f_values[hull[it2 as usize]];
-                if t2_d_cand != t1_d || t2_f_cand != t1_f {
-                    break;
-                }
-                it2 -= 1;
-            }
-            if it2 < 0 {
-                break;
-            }
-            let t2_d = diameters[hull[it2 as usize]];
-            let t2_f = f_values[hull[it2 as usize]];
-
-            let cross = (t1_d - t2_d) * (y - t2_f) - (t1_f - t2_f) * (x - t2_d);
-            if cross >= 0.0 {
-                break;
-            }
-            hull.pop();
-        }
-        hull.push(i);
-        i += 1;
-    }
-
-    // Add points at (xmax, ymaxmin)
-    if allow_dups {
-        for j in nmax_start..npts {
-            if diameters[j] == xmax && f_values[j] == ymaxmin {
-                hull.push(j);
-            } else if diameters[j] != xmax {
-                break;
-            }
-        }
-    } else {
-        for j in nmax_start..npts {
-            if diameters[j] == xmax && f_values[j] == ymaxmin {
-                hull.push(j);
-                break;
-            }
-        }
-    }
-
-    hull
+    direct_nlopt::cdirect::port::convex_hull(
+        diameters.len(),
+        &|i| (diameters[i], f_values[i]),
+        allow_dups,
+    )
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -601,4 +475,79 @@ fn test_rect_diameter_very_large_widths() {
     let c_gab = c_rect_diameter(2, &w, 1);
     let r_gab = rust_rect_diameter(2, &w, 1);
     assert_eq!(c_gab, r_gab, "very large Gablonsky");
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// Randomized comparison against NLopt's real convex_hull()
+// ══════════════════════════════════════════════════════════════════════════════
+
+/// cdirect.c quirk: the second hull vertex is never popped (`t2 = hull[it2--]; if (it2 < 0)
+/// break;`). A textbook hull of these points would not contain index 1.
+#[test]
+fn test_convex_hull_second_vertex_quirk() {
+    let d = [1.0, 2.0, 3.0, 4.0];
+    let f = [10.0, 6.0, 1.5, 1.0];
+    for dups in [false, true] {
+        let c = c_convex_hull(&d, &f, dups);
+        assert_eq!(c, vec![0, 1, 2, 3], "C hull (allow_dups={dups})");
+        assert_eq!(rust_convex_hull(&d, &f, dups), c);
+    }
+}
+
+/// Equal points at the same diameter: skipped without `allow_dups`, kept with it.
+#[test]
+fn test_convex_hull_tied_points_dup_handling() {
+    let d = [1.0, 2.0, 2.0, 2.0, 3.0, 4.0];
+    let f = [0.0, 0.3, 0.3, 0.3, 1.0, 3.0];
+    assert_eq!(c_convex_hull(&d, &f, false), vec![0, 1, 4, 5]);
+    assert_eq!(c_convex_hull(&d, &f, true), vec![0, 1, 2, 3, 4, 5]);
+    assert_eq!(rust_convex_hull(&d, &f, false), vec![0, 1, 4, 5]);
+    assert_eq!(rust_convex_hull(&d, &f, true), vec![0, 1, 2, 3, 4, 5]);
+}
+
+/// Random DIRECT-like point sets (diameters from a few float-rounded levels, tie-heavy f
+/// values, occasional signed zeros and infinities) sorted by (d, f): the Rust hull must equal
+/// the C hull index for index.
+#[test]
+fn test_convex_hull_random_sets_match_c() {
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = move || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 33) as u32
+    };
+    let mut checked = 0;
+    for case in 0..40_000 {
+        let nlev = 1 + (next() % 12) as usize;
+        let levels: Vec<f64> = {
+            let mut v: Vec<f64> = (0..nlev).map(|k| ((0.5f64 / 3f64.powi(k as i32)) as f32) as f64).collect();
+            if case % 7 == 0 {
+                v.push(((2.0f64).sqrt() * 0.5) as f32 as f64);
+            }
+            v
+        };
+        let n = 1 + (next() % 60) as usize;
+        let fvals = [3u32, 7, 40, 1000][(next() % 4) as usize];
+        let mut pts: Vec<(f64, f64)> = (0..n)
+            .map(|_| {
+                let d = levels[(next() as usize) % levels.len()];
+                let mut f = (next() % fvals) as f64 * 0.25 - 1.0;
+                match next() % 50 {
+                    0 => f = -0.0,
+                    1 => f = f64::INFINITY,
+                    _ => {}
+                }
+                (d, f)
+            })
+            .collect();
+        pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap().then(a.1.partial_cmp(&b.1).unwrap()));
+        let d: Vec<f64> = pts.iter().map(|p| p.0).collect();
+        let f: Vec<f64> = pts.iter().map(|p| p.1).collect();
+        for dups in [false, true] {
+            let c = c_convex_hull(&d, &f, dups);
+            let r = rust_convex_hull(&d, &f, dups);
+            assert_eq!(c, r, "case {case} allow_dups={dups}\n d={d:?}\n f={f:?}");
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 80_000);
 }

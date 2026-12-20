@@ -10,14 +10,18 @@
 mod nlopt_ffi;
 
 use std::os::raw::{c_double, c_int, c_void};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use direct_nlopt::direct::Direct;
 use direct_nlopt::trace::TraceWriter;
 use direct_nlopt::types::{DirectAlgorithm, DirectOptions, DIRECT_UNKNOWN_FGLOBAL};
 
-// Serialize all C FFI calls — the NLOPT C code is not thread-safe.
-static C_FFI_MUTEX: Mutex<()> = Mutex::new(());
+// No lock is needed around the C calls: the DIRECT C code and the tracing shim keep no mutable
+// process-global state (the RNG and timer are thread-local, red-black `nil` is never written,
+// the remaining statics are read-only constants), so the tests may run in parallel. The flaky
+// failures once seen here (mismatched `dims=[..]`, SIGABRT) were a heap overflow in the shim
+// (`list2` was allocated with `n` instead of `2n` ints), not a race; see
+// nlopt-shim/nlopt_trace_shim.c.
 
 fn sphere(x: &[f64]) -> f64 {
     x.iter().map(|xi| xi * xi).sum()
@@ -48,7 +52,6 @@ fn run_c_trace(
     magic_eps: f64,
     algmethod: i32,
 ) -> (String, Vec<f64>, f64) {
-    let _lock = C_FFI_MUTEX.lock().unwrap();
     let mut x_out = vec![0.0f64; n];
     let mut minf_out: f64 = 0.0;
     let buf_size = 1024 * 1024; // 1MB buffer
@@ -207,8 +210,11 @@ fn test_trace_sphere_2d_gablonsky_5iter() {
     eprintln!("{}", rust_trace);
 
     // Compare results
-    assert_eq!(c_minf, rust_minf, "minf mismatch: C={}, Rust={}", c_minf, rust_minf);
-    assert_eq!(c_x, rust_x, "x mismatch: C={:?}, Rust={:?}", c_x, rust_x);
+    assert_eq!(c_minf.to_bits(), rust_minf.to_bits(), "minf mismatch: C={}, Rust={}", c_minf, rust_minf);
+    assert_eq!(
+        c_x.iter().map(|v| v.to_bits()).collect::<Vec<u64>>(),
+        rust_x.iter().map(|v| v.to_bits()).collect::<Vec<u64>>(),
+        "x mismatch: C={:?}, Rust={:?}", c_x, rust_x);
 
     // Compare traces
     let mismatches = compare_traces(&c_trace, &rust_trace);
@@ -239,8 +245,11 @@ fn test_trace_sphere_2d_original_5iter() {
     eprintln!("=== RUST TRACE (Original) ===");
     eprintln!("{}", rust_trace);
 
-    assert_eq!(c_minf, rust_minf, "minf mismatch: C={}, Rust={}", c_minf, rust_minf);
-    assert_eq!(c_x, rust_x, "x mismatch: C={:?}, Rust={:?}", c_x, rust_x);
+    assert_eq!(c_minf.to_bits(), rust_minf.to_bits(), "minf mismatch: C={}, Rust={}", c_minf, rust_minf);
+    assert_eq!(
+        c_x.iter().map(|v| v.to_bits()).collect::<Vec<u64>>(),
+        rust_x.iter().map(|v| v.to_bits()).collect::<Vec<u64>>(),
+        "x mismatch: C={:?}, Rust={:?}", c_x, rust_x);
 
     let mismatches = compare_traces(&c_trace, &rust_trace);
     if !mismatches.is_empty() {
@@ -265,8 +274,11 @@ fn test_trace_sphere_3d_gablonsky_5iter() {
     let (c_trace, c_x, c_minf) = run_c_trace(n, &lower, &upper, max_feval as i32, max_iter as i32, magic_eps, 1);
     let (rust_trace, rust_x, rust_minf) = run_rust_trace(&bounds, max_feval, max_iter, magic_eps, DirectAlgorithm::GablonskyLocallyBiased);
 
-    assert_eq!(c_minf, rust_minf, "minf mismatch: C={}, Rust={}", c_minf, rust_minf);
-    assert_eq!(c_x, rust_x, "x mismatch: C={:?}, Rust={:?}", c_x, rust_x);
+    assert_eq!(c_minf.to_bits(), rust_minf.to_bits(), "minf mismatch: C={}, Rust={}", c_minf, rust_minf);
+    assert_eq!(
+        c_x.iter().map(|v| v.to_bits()).collect::<Vec<u64>>(),
+        rust_x.iter().map(|v| v.to_bits()).collect::<Vec<u64>>(),
+        "x mismatch: C={:?}, Rust={:?}", c_x, rust_x);
 
     let mismatches = compare_traces(&c_trace, &rust_trace);
     if !mismatches.is_empty() {
@@ -295,8 +307,11 @@ fn test_trace_sphere_2d_gablonsky_20iter() {
     let (c_trace, c_x, c_minf) = run_c_trace(n, &lower, &upper, max_feval as i32, max_iter as i32, magic_eps, 1);
     let (rust_trace, rust_x, rust_minf) = run_rust_trace(&bounds, max_feval, max_iter, magic_eps, DirectAlgorithm::GablonskyLocallyBiased);
 
-    assert_eq!(c_minf, rust_minf, "minf mismatch: C={}, Rust={}", c_minf, rust_minf);
-    assert_eq!(c_x, rust_x, "x mismatch: C={:?}, Rust={:?}", c_x, rust_x);
+    assert_eq!(c_minf.to_bits(), rust_minf.to_bits(), "minf mismatch: C={}, Rust={}", c_minf, rust_minf);
+    assert_eq!(
+        c_x.iter().map(|v| v.to_bits()).collect::<Vec<u64>>(),
+        rust_x.iter().map(|v| v.to_bits()).collect::<Vec<u64>>(),
+        "x mismatch: C={:?}, Rust={:?}", c_x, rust_x);
 
     let mismatches = compare_traces(&c_trace, &rust_trace);
     if !mismatches.is_empty() {

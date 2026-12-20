@@ -17,13 +17,13 @@
 /* Include the generated Rust FFI header */
 #include "../include/direct_nlopt.h"
 
-/* NLOPT return codes (matching direct.h) */
-#define DIRECT_INVALID_BOUNDS      (-1)
-#define DIRECT_MAXFEVAL_EXCEEDED    1
-#define DIRECT_MAXITER_EXCEEDED     2
-#define DIRECT_GLOBAL_FOUND         3
-#define DIRECT_VOLTOL               4
-#define DIRECT_SIGMATOL             5
+/* Return codes come from the header (DIRECT_NLOPT_*). */
+#define DIRECT_INVALID_BOUNDS      DIRECT_NLOPT_INVALID_BOUNDS
+#define DIRECT_MAXFEVAL_EXCEEDED   DIRECT_NLOPT_MAXFEVAL_EXCEEDED
+#define DIRECT_MAXITER_EXCEEDED    DIRECT_NLOPT_MAXITER_EXCEEDED
+#define DIRECT_GLOBAL_FOUND        DIRECT_NLOPT_GLOBAL_FOUND
+#define DIRECT_VOLTOL              DIRECT_NLOPT_VOLTOL
+#define DIRECT_SIGMATOL            DIRECT_NLOPT_SIGMATOL
 
 /* ──────────────────────────────────────────────────────────────────────────── */
 /* Test objective functions                                                    */
@@ -97,7 +97,7 @@ static int test_sphere_gablonsky(void) {
         1e-4, 0.0,   /* magic_eps, magic_eps_abs */
         0.0, -1.0,   /* volume_reltol, sigma_reltol */
         NULL,         /* force_stop */
-        -HUGE_VAL, 0.0, /* fglobal, fglobal_reltol */
+        DIRECT_UNKNOWN_FGLOBAL, DIRECT_UNKNOWN_FGLOBAL_RELTOL, /* fglobal, fglobal_reltol */
         NULL,         /* logfile */
         DIRECT_NLOPT_ALGORITHM_GABLONSKY
     );
@@ -125,7 +125,7 @@ static int test_sphere_original(void) {
         1e-4, 0.0,
         0.0, -1.0,
         NULL,
-        -HUGE_VAL, 0.0,
+        DIRECT_UNKNOWN_FGLOBAL, DIRECT_UNKNOWN_FGLOBAL_RELTOL,
         NULL,
         DIRECT_NLOPT_ALGORITHM_ORIGINAL
     );
@@ -151,7 +151,7 @@ static int test_rosenbrock(void) {
         1e-4, 0.0,
         0.0, -1.0,
         NULL,
-        -HUGE_VAL, 0.0,
+        DIRECT_UNKNOWN_FGLOBAL, DIRECT_UNKNOWN_FGLOBAL_RELTOL,
         NULL,
         DIRECT_NLOPT_ALGORITHM_GABLONSKY
     );
@@ -177,7 +177,7 @@ static int test_rastrigin(void) {
         1e-4, 0.0,
         0.0, -1.0,
         NULL,
-        -HUGE_VAL, 0.0,
+        DIRECT_UNKNOWN_FGLOBAL, DIRECT_UNKNOWN_FGLOBAL_RELTOL,
         NULL,
         DIRECT_NLOPT_ALGORITHM_GABLONSKY
     );
@@ -199,10 +199,11 @@ static int test_optimize_full(void) {
         sphere, NULL,
         2, lb, ub, x, &minf,
         500, 0,
+        0.0, 0.0,    /* start, maxtime */
         1e-4, 0.0,
         0.0, -1.0,
         NULL,
-        -HUGE_VAL, 0.0,
+        DIRECT_UNKNOWN_FGLOBAL, DIRECT_UNKNOWN_FGLOBAL_RELTOL,
         DIRECT_NLOPT_ALGORITHM_GABLONSKY
     );
 
@@ -230,7 +231,7 @@ static int test_higher_dim(void) {
         1e-4, 0.0,
         0.0, -1.0,
         NULL,
-        -HUGE_VAL, 0.0,
+        DIRECT_UNKNOWN_FGLOBAL, DIRECT_UNKNOWN_FGLOBAL_RELTOL,
         NULL,
         DIRECT_NLOPT_ALGORITHM_GABLONSKY
     );
@@ -265,13 +266,103 @@ static int test_invalid_dimension(void) {
         1e-4, 0.0,
         0.0, -1.0,
         NULL,
-        -HUGE_VAL, 0.0,
+        DIRECT_UNKNOWN_FGLOBAL, DIRECT_UNKNOWN_FGLOBAL_RELTOL,
         NULL,
         DIRECT_NLOPT_ALGORITHM_GABLONSKY
     );
 
     ASSERT_TRUE(ret < 0, "return code should be negative (error)");
     printf("  OK: ret=%d (error as expected)\n", ret);
+    return 0;
+}
+
+/* Objective that raises *force_stop at its 5th call (data = struct stop_ctx). */
+struct stop_ctx { int calls; int *flag; };
+
+static double sphere_stop_at_5(int n, const double *x, int *undefined_flag, void *data) {
+    struct stop_ctx *ctx = (struct stop_ctx *)data;
+    if (++ctx->calls == 5)
+        *ctx->flag = 1;
+    return sphere(n, x, undefined_flag, NULL);
+}
+
+static int test_force_stop(void) {
+    printf("test_force_stop...\n");
+    double lb[] = {-5.0, -5.0};
+    double ub[] = {5.0, 5.0};
+    double x[2] = {0.0, 0.0};
+    double minf = 1e30;
+    int stop = 0;
+    struct stop_ctx ctx = {0, &stop};
+
+    int ret = direct_nlopt_optimize(
+        sphere_stop_at_5, &ctx,
+        2, lb, ub, x, &minf,
+        5000, 0,
+        0.0, 0.0,
+        1e-4, 0.0,
+        0.0, -1.0,
+        &stop,
+        DIRECT_UNKNOWN_FGLOBAL, DIRECT_UNKNOWN_FGLOBAL_RELTOL,
+        NULL,
+        DIRECT_NLOPT_ALGORITHM_GABLONSKY
+    );
+
+    ASSERT_TRUE(ret == DIRECT_NLOPT_FORCED_STOP, "return code should be FORCED_STOP");
+    ASSERT_TRUE(ctx.calls == 5, "no objective call after force_stop was raised");
+    printf("  OK: ret=%d after %d calls\n", ret, ctx.calls);
+    return 0;
+}
+
+static int test_maxtime(void) {
+    printf("test_maxtime...\n");
+    double lb[] = {-5.0, -5.0};
+    double ub[] = {5.0, 5.0};
+    double x[2] = {0.0, 0.0};
+    double minf = 1e30;
+
+    /* the budget started 10 s ago and is 1 s long: expired after the first evaluation */
+    int ret = direct_nlopt_optimize(
+        sphere, NULL,
+        2, lb, ub, x, &minf,
+        5000, 0,
+        direct_nlopt_seconds() - 10.0, 1.0,
+        1e-4, 0.0,
+        0.0, -1.0,
+        NULL,
+        DIRECT_UNKNOWN_FGLOBAL, DIRECT_UNKNOWN_FGLOBAL_RELTOL,
+        NULL,
+        DIRECT_NLOPT_ALGORITHM_GABLONSKY
+    );
+
+    ASSERT_TRUE(ret == DIRECT_NLOPT_MAXTIME_EXCEEDED, "return code should be MAXTIME_EXCEEDED");
+    printf("  OK: ret=%d\n", ret);
+    return 0;
+}
+
+static int test_invalid_bounds(void) {
+    printf("test_invalid_bounds...\n");
+    double lb[] = {1.0};
+    double ub[] = {1.0};
+    double x[1] = {42.0};
+    double minf = 7.0;
+
+    int ret = direct_nlopt_optimize(
+        sphere, NULL,
+        1, lb, ub, x, &minf,
+        500, 0,
+        0.0, 0.0,
+        1e-4, 0.0,
+        0.0, -1.0,
+        NULL,
+        DIRECT_UNKNOWN_FGLOBAL, DIRECT_UNKNOWN_FGLOBAL_RELTOL,
+        NULL,
+        DIRECT_NLOPT_ALGORITHM_GABLONSKY
+    );
+
+    ASSERT_TRUE(ret == DIRECT_NLOPT_INVALID_BOUNDS, "return code should be INVALID_BOUNDS");
+    ASSERT_TRUE(x[0] == 42.0 && minf == 7.0, "outputs must be untouched");
+    printf("  OK: ret=%d\n", ret);
     return 0;
 }
 
@@ -290,6 +381,9 @@ int main(void) {
     test_higher_dim();
     test_version();
     test_invalid_dimension();
+    test_invalid_bounds();
+    test_force_stop();
+    test_maxtime();
 
     printf("\n=== Results: %d/%d passed, %d failed ===\n",
            tests_passed, tests_run, tests_failed);

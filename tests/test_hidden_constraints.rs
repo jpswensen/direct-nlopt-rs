@@ -212,17 +212,17 @@ fn test_hidden_constraint_circle_gablonsky() {
 
     // Verify IDENTICAL results
     assert_eq!(
-        c_result.x[0], rust_result.x[0],
+        c_result.x[0].to_bits(), rust_result.x[0].to_bits(),
         "x[0] mismatch: C={:.15e}, Rust={:.15e}",
         c_result.x[0], rust_result.x[0]
     );
     assert_eq!(
-        c_result.x[1], rust_result.x[1],
+        c_result.x[1].to_bits(), rust_result.x[1].to_bits(),
         "x[1] mismatch: C={:.15e}, Rust={:.15e}",
         c_result.x[1], rust_result.x[1]
     );
     assert_eq!(
-        c_result.minf, rust_result.fun,
+        c_result.minf.to_bits(), rust_result.fun.to_bits(),
         "minf mismatch: C={:.15e}, Rust={:.15e}",
         c_result.minf, rust_result.fun
     );
@@ -259,11 +259,11 @@ fn test_hidden_constraint_circle_original() {
              rust_result.x[0], rust_result.x[1], rust_result.fun, rust_result.nfev,
              rust_result.return_code);
 
-    assert_eq!(c_result.x[0], rust_result.x[0],
+    assert_eq!(c_result.x[0].to_bits(), rust_result.x[0].to_bits(),
         "x[0] mismatch: C={:.15e}, Rust={:.15e}", c_result.x[0], rust_result.x[0]);
-    assert_eq!(c_result.x[1], rust_result.x[1],
+    assert_eq!(c_result.x[1].to_bits(), rust_result.x[1].to_bits(),
         "x[1] mismatch: C={:.15e}, Rust={:.15e}", c_result.x[1], rust_result.x[1]);
-    assert_eq!(c_result.minf, rust_result.fun,
+    assert_eq!(c_result.minf.to_bits(), rust_result.fun.to_bits(),
         "minf mismatch: C={:.15e}, Rust={:.15e}", c_result.minf, rust_result.fun);
     assert_eq!(c_nfev, rust_result.nfev,
         "nfev mismatch: C={}, Rust={}", c_nfev, rust_result.nfev);
@@ -314,10 +314,10 @@ fn test_hidden_constraint_circle_3d_gablonsky() {
     println!("Rust: x={:?}, minf={:.15e}, nfev={}", rust_result.x, rust_result.fun, rust_result.nfev);
 
     for i in 0..3 {
-        assert_eq!(c_result.x[i], rust_result.x[i],
+        assert_eq!(c_result.x[i].to_bits(), rust_result.x[i].to_bits(),
             "x[{}] mismatch: C={:.15e}, Rust={:.15e}", i, c_result.x[i], rust_result.x[i]);
     }
-    assert_eq!(c_result.minf, rust_result.fun,
+    assert_eq!(c_result.minf.to_bits(), rust_result.fun.to_bits(),
         "minf mismatch: C={:.15e}, Rust={:.15e}", c_result.minf, rust_result.fun);
     assert_eq!(c_nfev, rust_result.nfev,
         "nfev mismatch: C={}, Rust={}", c_nfev, rust_result.nfev);
@@ -356,11 +356,11 @@ fn test_hidden_constraint_annular_gablonsky() {
              rust_result.x[0], rust_result.x[1], rust_result.fun, rust_result.nfev,
              rust_result.return_code);
 
-    assert_eq!(c_result.x[0], rust_result.x[0],
+    assert_eq!(c_result.x[0].to_bits(), rust_result.x[0].to_bits(),
         "x[0] mismatch: C={:.15e}, Rust={:.15e}", c_result.x[0], rust_result.x[0]);
-    assert_eq!(c_result.x[1], rust_result.x[1],
+    assert_eq!(c_result.x[1].to_bits(), rust_result.x[1].to_bits(),
         "x[1] mismatch: C={:.15e}, Rust={:.15e}", c_result.x[1], rust_result.x[1]);
-    assert_eq!(c_result.minf, rust_result.fun,
+    assert_eq!(c_result.minf.to_bits(), rust_result.fun.to_bits(),
         "minf mismatch: C={:.15e}, Rust={:.15e}", c_result.minf, rust_result.fun);
     assert_eq!(c_nfev, rust_result.nfev,
         "nfev mismatch: C={}, Rust={}", c_nfev, rust_result.nfev);
@@ -393,11 +393,11 @@ fn test_hidden_constraint_annular_original() {
              rust_result.x[0], rust_result.x[1], rust_result.fun, rust_result.nfev,
              rust_result.return_code);
 
-    assert_eq!(c_result.x[0], rust_result.x[0],
+    assert_eq!(c_result.x[0].to_bits(), rust_result.x[0].to_bits(),
         "x[0] mismatch: C={:.15e}, Rust={:.15e}", c_result.x[0], rust_result.x[0]);
-    assert_eq!(c_result.x[1], rust_result.x[1],
+    assert_eq!(c_result.x[1].to_bits(), rust_result.x[1].to_bits(),
         "x[1] mismatch: C={:.15e}, Rust={:.15e}", c_result.x[1], rust_result.x[1]);
-    assert_eq!(c_result.minf, rust_result.fun,
+    assert_eq!(c_result.minf.to_bits(), rust_result.fun.to_bits(),
         "minf mismatch: C={:.15e}, Rust={:.15e}", c_result.minf, rust_result.fun);
     assert_eq!(c_nfev, rust_result.nfev,
         "nfev mismatch: C={}, Rust={}", c_nfev, rust_result.nfev);

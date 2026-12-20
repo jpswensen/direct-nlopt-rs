@@ -3,7 +3,7 @@
 # run_performance_report.sh
 #
 # Runs the comprehensive performance benchmark suite and writes results
-# to PERFORMANCE.md in the crate root.
+# to $CARGO_TARGET_DIR/performance_report.md (default: target/).
 #
 # Usage:
 #   ./run_performance_report.sh
@@ -18,15 +18,15 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
 echo "=== Building performance_report example (release) ==="
-RUSTFLAGS="-C target-cpu=native" cargo build --example performance_report --release 2>&1
+cargo build --example performance_report --release 2>&1
 
 echo ""
 echo "=== Running performance benchmarks ==="
 echo "This may take a few minutes..."
 echo ""
 
-RUSTFLAGS="-C target-cpu=native" cargo run --example performance_report --release
+cargo run --example performance_report --release
 
 echo ""
 echo "=== Done ==="
-echo "Results written to PERFORMANCE.md"
+echo "Results written to ${CARGO_TARGET_DIR:-target}/performance_report.md"

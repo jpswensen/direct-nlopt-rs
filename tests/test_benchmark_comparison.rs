@@ -13,25 +13,31 @@
 mod nlopt_ffi;
 
 use nlopt_ffi::{
-    DirectAlgorithmC, DirectObjectiveFuncC, direct_optimize,
+    DirectAlgorithmC, DirectObjectiveFuncC, DirectReturnCodeC, direct_optimize,
 };
-use std::os::raw::c_int;
+use std::os::raw::{c_double, c_int, c_void};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use direct_nlopt::{DirectBuilder, types::DirectAlgorithm};
 
 // ── Test functions (Rust versions) ──
 
+// NOTE: these must perform exactly the same floating-point operations, in the same order, as
+// the C-callable twins in tests/nlopt_ffi.rs, otherwise bitwise C-vs-Rust comparison is
+// meaningless.
 fn sphere_rs(x: &[f64]) -> f64 {
-    x.iter().map(|xi| xi * xi).sum()
+    let mut sum = 0.0;
+    for &xi in x {
+        sum += xi * xi;
+    }
+    sum
 }
 
 fn rosenbrock_rs(x: &[f64]) -> f64 {
     let mut sum = 0.0;
     for i in 0..x.len() - 1 {
-        let t1 = x[i + 1] - x[i] * x[i];
-        let t2 = 1.0 - x[i];
-        sum += 100.0 * t1 * t1 + t2 * t2;
+        sum += 100.0 * (x[i + 1] - x[i] * x[i]).powi(2) + (1.0 - x[i]).powi(2);
     }
     sum
 }
@@ -48,9 +54,31 @@ fn rastrigin_rs(x: &[f64]) -> f64 {
 struct BenchResult {
     time_ms: f64,
     minf: f64,
+    x: Vec<f64>,
+    rc: i32,
     nfev: Option<usize>,
     nit: Option<usize>,
 }
+
+/// Counting trampoline: forwards to the real C-callable objective and counts the calls.
+struct CountData {
+    f: DirectObjectiveFuncC,
+    calls: AtomicUsize,
+}
+
+extern "C" fn counting_c(
+    n: c_int,
+    x: *const c_double,
+    undef: *mut c_int,
+    data: *mut c_void,
+) -> c_double {
+    let d = unsafe { &*(data as *const CountData) };
+    d.calls.fetch_add(1, Ordering::Relaxed);
+    (d.f)(n, x, undef, std::ptr::null_mut())
+}
+
+/// `magic_eps` passed to the C `direct_optimize` below; the Rust runs must use the same value.
+const MAGIC_EPS: f64 = 1e-4;
 
 fn time_nlopt_c(
     func: DirectObjectiveFuncC,
@@ -94,12 +122,13 @@ fn time_nlopt_c(
     }
 
     let mut total_ms = 0.0;
+    let mut last_rc = DirectReturnCodeC::DIRECT_MAXFEVAL_EXCEEDED;
     for _ in 0..num_runs {
         x.fill(0.0);
         force_stop = 0;
         let t0 = Instant::now();
         unsafe {
-            direct_optimize(
+            last_rc = direct_optimize(
                 func,
                 std::ptr::null_mut(),
                 dim as c_int,
@@ -128,6 +157,8 @@ fn time_nlopt_c(
     BenchResult {
         time_ms: total_ms / num_runs as f64,
         minf,
+        x,
+        rc: last_rc as i32,
         nfev: None,
         nit: None,
     }
@@ -149,6 +180,7 @@ fn time_rust(
     let _ = DirectBuilder::new(func, bounds.clone())
         .algorithm(algo)
         .max_feval(maxfeval)
+        .magic_eps(MAGIC_EPS)
         .parallel(parallel)
         .minimize();
 
@@ -156,12 +188,15 @@ fn time_rust(
     let mut last_nfev = 0;
     let mut last_nit = 0;
     let mut last_minf = 0.0;
+    let mut last_x = Vec::new();
+    let mut last_rc = 0;
 
     for _ in 0..num_runs {
         let t0 = Instant::now();
         let result = DirectBuilder::new(func, bounds.clone())
             .algorithm(algo)
             .max_feval(maxfeval)
+            .magic_eps(MAGIC_EPS)
             .parallel(parallel)
             .minimize()
             .unwrap();
@@ -169,11 +204,15 @@ fn time_rust(
         last_nfev = result.nfev;
         last_nit = result.nit;
         last_minf = result.fun;
+        last_x = result.x;
+        last_rc = result.return_code as i32;
     }
 
     BenchResult {
         time_ms: total_ms / num_runs as f64,
         minf: last_minf,
+        x: last_x,
+        rc: last_rc,
         nfev: Some(last_nfev),
         nit: Some(last_nit),
     }
@@ -435,17 +474,65 @@ fn test_benchmark_comparison() {
             rs_serial.nit.unwrap_or(0),
         );
 
-        // Verify results are close (exact correctness is verified by other tests)
-        let tol = if cfg.dim <= 2 { 1e-10 } else { 1e-2 };
-        assert!(
-            (c_res.minf - rs_serial.minf).abs() < tol
-                || (c_res.minf - rs_serial.minf).abs() / c_res.minf.abs().max(1e-15) < tol,
-            "{} {}: C minf={:.15e} != Rust minf={:.15e}",
-            cfg.name,
-            cfg.algo_name,
+        // Serial Rust must be bit-identical to C: x, minf, return code and evaluation count.
+        // (The timed C runs above use the plain objective; count calls in one extra run.)
+        let counter = CountData { f: cfg.func_c, calls: AtomicUsize::new(0) };
+        let mut cx = vec![0.0f64; cfg.dim];
+        let mut cminf = 0.0f64;
+        let mut cfs: c_int = 0;
+        let lower = vec![cfg.lb; cfg.dim];
+        let upper = vec![cfg.ub; cfg.dim];
+        let crc = unsafe {
+            direct_optimize(
+                counting_c,
+                &counter as *const CountData as *mut c_void,
+                cfg.dim as c_int,
+                lower.as_ptr(),
+                upper.as_ptr(),
+                cx.as_mut_ptr(),
+                &mut cminf,
+                cfg.maxfeval as i32,
+                -1,
+                0.0,
+                0.0,
+                MAGIC_EPS,
+                0.0,
+                0.0,
+                -1.0,
+                &mut cfs,
+                f64::NEG_INFINITY,
+                0.0,
+                std::ptr::null_mut(),
+                cfg.algo_c,
+            )
+        } as i32;
+        let c_nfev = counter.calls.load(Ordering::Relaxed);
+        let label = format!("{} {}", cfg.name, cfg.algo_name);
+        assert_eq!(
+            c_res.minf.to_bits(),
+            rs_serial.minf.to_bits(),
+            "{}: timed C minf={:.17e} != Rust minf={:.17e}",
+            label,
             c_res.minf,
             rs_serial.minf
         );
+        assert_eq!(cminf.to_bits(), rs_serial.minf.to_bits(), "{}: minf C={:.17e} Rust={:.17e}", label, cminf, rs_serial.minf);
+        assert_eq!(
+            cx.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            rs_serial.x.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "{}: x C={:?} Rust={:?}",
+            label,
+            cx,
+            rs_serial.x
+        );
+        assert_eq!(c_res.x, cx, "{}: timed C run and counted C run disagree", label);
+        assert_eq!(crc, rs_serial.rc, "{}: return code C={} Rust={}", label, crc, rs_serial.rc);
+        assert_eq!(c_res.rc, crc, "{}: timed/counted C return codes disagree", label);
+        assert_eq!(Some(c_nfev), rs_serial.nfev, "{}: nfev C={} Rust={:?}", label, c_nfev, rs_serial.nfev);
+        // The parallel run is intentionally NOT compared bitwise against C (a non-faithful path:
+        // evaluation order differs); its result equality with serial is covered by
+        // tests/test_parallel_verification.rs. Sanity only:
+        assert!(rs_parallel.minf.is_finite(), "{}: parallel minf not finite", label);
     }
 
     println!();

@@ -163,12 +163,12 @@ fn run_comparison_1d(
     );
 
     assert_eq!(
-        c_result.x[0], rust_result.x[0],
+        c_result.x[0].to_bits(), rust_result.x[0].to_bits(),
         "{} x[0] mismatch: C={:.15e}, Rust={:.15e}",
         name, c_result.x[0], rust_result.x[0]
     );
     assert_eq!(
-        c_result.minf, rust_result.fun,
+        c_result.minf.to_bits(), rust_result.fun.to_bits(),
         "{} minf mismatch: C={:.15e}, Rust={:.15e}",
         name, c_result.minf, rust_result.fun
     );
@@ -630,8 +630,8 @@ fn test_1d_initial_nfev_is_3() {
         "C nfev={} differs from Rust nfev={} at maxfeval=3",
         c_nfev, result.nfev
     );
-    assert_eq!(c_result.x[0], result.x[0], "x[0] mismatch at maxfeval=3");
-    assert_eq!(c_result.minf, result.fun, "minf mismatch at maxfeval=3");
+    assert_eq!(c_result.x[0].to_bits(), result.x[0].to_bits(), "x[0] mismatch at maxfeval=3");
+    assert_eq!(c_result.minf.to_bits(), result.fun.to_bits(), "minf mismatch at maxfeval=3");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

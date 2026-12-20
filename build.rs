@@ -1,5 +1,9 @@
 // build.rs - Optionally compiles NLOPT DIRECT C source files for comparison testing.
 // Feature-gated behind "nlopt-compare" to avoid requiring a C compiler for normal builds.
+//
+// The C reference is built from the NLOPT sources in ../nlopt (read-only) with
+// -O2 -ffp-contract=off -fno-fast-math and no -march. Its floating-point results are the
+// baseline for bitwise parity tests, so they must not depend on the host CPU.
 
 fn main() {
     #[cfg(feature = "nlopt-compare")]
@@ -27,36 +31,56 @@ fn build_nlopt_direct() {
         nlopt_cdirect_dir
     );
 
-    cc::Build::new()
+    let c_sources = [
         // NLOPT DIRECT algorithm source files (Gablonsky translation)
-        .file(nlopt_direct_dir.join("DIRect.c"))
-        .file(nlopt_direct_dir.join("DIRsubrout.c"))
-        .file(nlopt_direct_dir.join("DIRserial.c"))
-        .file(nlopt_direct_dir.join("direct_wrap.c"))
+        nlopt_direct_dir.join("DIRect.c"),
+        nlopt_direct_dir.join("DIRsubrout.c"),
+        nlopt_direct_dir.join("DIRserial.c"),
+        nlopt_direct_dir.join("direct_wrap.c"),
         // NLOPT cdirect algorithm source files (SGJ re-implementation)
-        .file(nlopt_cdirect_dir.join("cdirect.c"))
-        // NLOPT utility source files (stop, redblack tree, qsort_r)
-        .file(nlopt_util_dir.join("stop.c"))
-        .file(nlopt_util_dir.join("redblack.c"))
-        .file(nlopt_util_dir.join("qsort_r.c"))
-        // Shim providing additional test helpers (thirds, levels, hull, diameter)
-        .file(shim_dir.join("nlopt_util_shim.c"))
-        // Trace shim providing step-by-step tracing wrapper for DIRECT
-        .file(shim_dir.join("nlopt_trace_shim.c"))
-        // Include paths: shim headers first (provide nlopt_config.h, nlopt.h),
+        nlopt_cdirect_dir.join("cdirect.c"),
+        // NLOPT utility source files: stopping, red-black tree, qsort_r fallback,
+        // MT19937 RNG (nlopt_iurand), and timer (nlopt_seconds)
+        nlopt_util_dir.join("stop.c"),
+        nlopt_util_dir.join("redblack.c"),
+        nlopt_util_dir.join("qsort_r.c"),
+        nlopt_util_dir.join("mt19937ar.c"),
+        nlopt_util_dir.join("timer.c"),
+        // Shims providing test helpers (thirds, levels, hull, diameter) and the tracing wrapper
+        shim_dir.join("nlopt_util_shim.c"),
+        shim_dir.join("nlopt_trace_shim.c"),
+        // Native-C objectives for the small-budget timing test (tests/perf_gablonsky.rs)
+        shim_dir.join("nlopt_perf_shim.c"),
+    ];
+
+    cc::Build::new()
+        .files(&c_sources)
+        // Include paths: shim headers first (provide nlopt_config.h, nlopt.h, nlopt-util.h),
         // then NLOPT source directories
         .include(shim_dir)
         .include(nlopt_direct_dir)
         .include(nlopt_cdirect_dir)
         .include(nlopt_util_dir)
-        // Compiler flags
+        // Do not inherit rustc codegen flags (target-cpu from .cargo/config.toml) into C
+        .inherit_rustflags(false)
+        // Canonical FP semantics: no FMA contraction, no fast-math
+        .flag_if_supported("-ffp-contract=off")
+        .flag_if_supported("-fno-fast-math")
         .opt_level(2)
         .warnings(false)
         .compile("nlopt_direct");
 
-    // Ensure rebuild when shim sources change
-    println!("cargo:rerun-if-changed=nlopt-shim/nlopt_trace_shim.c");
-    println!("cargo:rerun-if-changed=nlopt-shim/nlopt_util_shim.c");
-    println!("cargo:rerun-if-changed=nlopt-shim/direct-internal.h");
+    // Rebuild when any compiled C source, or any header in the include directories, changes
+    for path in c_sources.iter() {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+    for dir in [shim_dir, nlopt_direct_dir, nlopt_cdirect_dir, nlopt_util_dir] {
+        for entry in std::fs::read_dir(dir).expect("failed to read C include directory") {
+            let path = entry.expect("failed to read C include directory entry").path();
+            if path.extension().is_some_and(|ext| ext == "h") {
+                println!("cargo:rerun-if-changed={}", path.display());
+            }
+        }
+    }
     println!("cargo:rerun-if-changed=build.rs");
 }
