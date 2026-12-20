@@ -2,7 +2,6 @@
 //!
 //!   cargo test --release --test perf_gablonsky -- --ignored --nocapture perf_tie_heavy
 //!   cargo test --release --test perf_gablonsky -- --ignored --nocapture perf_hidden_constraints
-//!   cargo test --release --test perf_gablonsky -- --ignored --nocapture perf_parallel_speedup
 //!   cargo test --release --features nlopt-compare --test perf_gablonsky -- --ignored --nocapture perf_small_budget
 //!
 //! Environment:
@@ -13,6 +12,8 @@
 //!   PERF_ONLY=<text>  only rows whose label contains the text (for profiling a single case)
 //!                     (`perf_small_budget` labels: `L sphere d=2 mf=1000`, `Orig rosenbrock d=10 mf=100`)
 //!
+//! Parallel-mode timing (both backends, C / Reference / Fast, 1-16 threads): `tests/perf_parallel.rs`.
+//!
 //! Every row checks that the engines produce identical results (x, f, nfev, nit, return code).
 //! With `--features nlopt-compare` the table also has a column for the NLopt C implementation
 //! (same objective, checked bitwise against the Rust result).
@@ -21,7 +22,6 @@ mod gablonsky_fuzz;
 #[cfg(feature = "nlopt-compare")]
 mod nlopt_ffi;
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -107,6 +107,7 @@ fn options(orig: bool, maxf: usize, eps: f64, engine: Engine) -> DirectOptions {
 fn time_c(f: &Objective, bounds: &[(f64, f64)], orig: bool, maxf: usize, eps: f64, reps: usize) -> (f64, Sig) {
     use nlopt_ffi::{DirectAlgorithmC, DirectObjectiveFuncC};
     use std::os::raw::{c_double, c_int, c_void};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     extern "C" {
         #[allow(clashing_extern_declarations)]
@@ -289,59 +290,6 @@ fn perf_hidden_constraints() {
     }
     let b5 = vec![(-2.0, 2.0); 5];
     row("flag_annulus 5D L 6000", nan_wrap(obj("flag_annulus")), &b5, false, 6000);
-}
-
-/// Busy-loop objective of about `micros` microseconds.
-fn expensive(micros: u64, n: usize) -> impl Fn(&[f64]) -> f64 + Send + Sync + 'static {
-    let calls = Arc::new(AtomicU64::new(0));
-    move |x: &[f64]| {
-        calls.fetch_add(1, Ordering::Relaxed);
-        let t0 = Instant::now();
-        let mut s = 0.0;
-        for i in 0..n {
-            s += (x[i] - 0.1 * i as f64).powi(2);
-        }
-        while t0.elapsed().as_micros() < micros as u128 {
-            s += 1e-300;
-            std::hint::black_box(s);
-        }
-        s
-    }
-}
-
-#[test]
-#[ignore = "timing table; set RAYON_NUM_THREADS before running"]
-fn perf_parallel_speedup() {
-    let threads = rayon::current_num_threads();
-    println!("rayon threads: {threads}");
-    println!("| case | serial s | parallel s | parallel_batch s | speedup | batch speedup | identical |");
-    println!("|---|---|---|---|---|---|---|");
-    for &(n, maxf) in &[(5usize, 2000usize), (5, 5000), (10, 2000), (10, 5000)] {
-        let bounds = vec![(-5.0, 5.0); n];
-        let mut secs = [0.0f64; 3];
-        let mut sigs = Vec::new();
-        for (k, (par, batch)) in [(false, false), (true, false), (true, true)].into_iter().enumerate() {
-            let mut opts = options(false, maxf, 1e-4, Engine::Fast);
-            opts.parallel = par;
-            opts.parallel_batch = batch;
-            opts.min_parallel_evals = 2;
-            let f = expensive(50, n);
-            let t0 = Instant::now();
-            let mut d = Direct::new(f, &bounds, opts).unwrap();
-            let r = d.minimize(None).unwrap();
-            secs[k] = t0.elapsed().as_secs_f64();
-            sigs.push(sig(&r));
-        }
-        println!(
-            "| {n}D {maxf} evals (50 us) | {:.3} | {:.3} | {:.3} | {:.2}x | {:.2}x | {} |",
-            secs[0],
-            secs[1],
-            secs[2],
-            secs[0] / secs[1],
-            secs[0] / secs[2],
-            if sigs[0] == sigs[1] && sigs[0] == sigs[2] { "yes" } else { "NO" }
-        );
-    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────────────────────

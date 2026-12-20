@@ -7,7 +7,7 @@ Rust `direct-nlopt-rs` (default engine `Engine::Fast`, plus `Engine::Reference`)
 - **Bit-identity.** All 68 grid rows match the C reference bitwise (x, f, nfev) for both `Fast` and `Reference`. Long-workload runs also agree on f and x; small-budget runs agree on nfev.
 - **Grid (68 rows).** `Fast` / C geomean 0.32 (range 0.03–0.94, i.e. Fast is faster than C on every row). `Reference` / C geomean 1.42 (range 1.04–5.13).
 - **Long workloads.** Constant-objective tie-heavy 3-D run (300,001 evals): Fast 0.049 s, C 45.4 s, Reference 59.6 s. Hidden-constraint NaN half-space 3-D run (16,007 evals): Fast 3.14 s, Reference 161.3 s, C 195.6 s (Reference is faster than C on this row). CDirect LocallyBiased d=2 sphere_shift (300,000 evals): Fast 84 ms, C 2,535 ms, Reference 2,955 ms.
-- **Parallel scaling.** On a 50 µs objective, CDirect parallel mode reaches 5.4–9.9x on 16 threads, and 0.0–1.7% of its objective calls are discarded speculation (not counted in `nfev`). Gablonsky `parallel_batch` reaches 7.6–9.4x on 16 threads; `parallel` reaches 1.5–3.0x.
+- **Parallel scaling.** `Fast` with `parallel: true`, returning exactly the serial result, against C serial (NLopt's C DIRECT has no parallel mode) over objective costs of 0.3 to 50 µs per call, on 1, 4, 8 and 16 threads (Section 5). On 16 threads the time relative to C is 0.19 at 50 µs for CDirect, 0.15 for Gablonsky `parallel_batch` and 0.52 for `parallel`; 0.30 / 0.19 / 0.88 at 10 µs; at 1 µs 16 threads are slower than C for CDirect (1.11) and `parallel` (2.32), and 4 threads are best (0.63 / 0.76; `parallel_batch` 0.51). Parallel mode starts to pay at about 0.5-1 µs per call on 4 threads and 1-2 µs on 16 (`parallel`: 10 µs on 16). CDirect discards 0.0-0.2% of its objective calls.
 - **Small budgets (100–5000 evals, Gablonsky).** Over 12 configurations (Original / DIRECT-L, sphere / Rosenbrock, d = 2, 5, 10) the geometric mean of `Fast` / C is 1.04 at 100 evaluations, 1.03–1.04 at 200, 1.02–1.03 at 500, 0.92–0.93 at 1000, 0.77–0.78 at 2000 and 0.53–0.54 at 5000 (two builds, three runs each); `Reference` / C is 1.03–1.05 at 100–200 evaluations and 1.07–1.14 from 500 on. A run at these sizes takes 10–200 µs. Section 6 has the tables, the command and the earlier figures.
 
 ## 2. Machine and build
@@ -31,8 +31,9 @@ Load gate: every timing block started with the 1-minute load average at or below
 | Gablonsky tie-heavy (Section 4) | 2.36 | 24.67 |
 | Gablonsky hidden-constraint, C column (Section 4) | 2.91 | 2.15 |
 | Gablonsky hidden-constraint, Fast and Reference (Section 4) | 2.15 | 2.13 |
-| CDirect parallel report (Section 5) | 2.94 | 3.92 |
-| Gablonsky parallel, RAYON 1 / 4 / 8 / 16 (Section 5) | 2.64 / 2.77 / 3.00 / 3.00 | 2.64 / 5.07 / 3.00 / 3.00 |
+| CDirect parallel, 1 / 10 / 50 µs and `min_parallel_evals` = 1 (Section 5.2; one run) | 2.89 | 2.50 |
+| Gablonsky parallel, same groups (Section 5.3; one run) | 2.50 | 4.31 |
+| Cost sweep 0.3 / 0.5 / 2 / 5 µs, CDirect and Gablonsky (Section 5.4; two runs) | 2.88 / 2.81 | 2.81 / 3.92 |
 | Small budgets, lazy storage and adaptive mirror, before (Section 6; run 1 / run 2) | 2.79 / 2.58 | 2.77 / 3.25 |
 | Small budgets, lazy storage and adaptive mirror, after (Section 6; run 1 / run 2) | 2.86 / 2.92 | 2.92 / 2.99 |
 | Small budgets, codegen and walk-strategy changes, before and after (Section 6; 3 runs of each of 4 binaries) | 2.67–2.99 per run | not recorded |
@@ -144,64 +145,386 @@ The halfspace row was measured under a quiet gate (1-min load ≤ 3, no cargo or
 
 ## 5. Parallel scaling
 
-### 5.1 CDirect (`parallel_speedup_report`)
+`tests/perf_parallel.rs` times `Fast` with `parallel: true` against NLopt's C DIRECT and against the serial engines, over a sweep of objective costs, for both backends. NLopt's C DIRECT is serial only, so every "C" figure below is C serial: the question is when a parallel `Fast` run beats both C and a serial `Fast` run. Parallel runs return exactly the serial result (`x`, `fun`, `nfev`; checked in every repetition of every row).
 
-16 logical CPUs; objective spins for about 50 µs per call. Columns: serial time; speedup on 1, 4, 8 and 16 rayon threads; wasted calls (objective calls beyond the counted nfev, maximum over the thread counts). Every parallel run equals the serial run (asserted by the test).
+**Results** (geometric means over the rows of each group, default `min_parallel_evals`; the tables are in 5.2-5.4):
 
-| algorithm | d | evals | serial ms | 1 thread | 4 threads | 8 threads | 16 threads | wasted calls |
+- **Serial engines.** From 10 µs per call on the objective dominates and C, `Reference` and `Fast` are within 5% of one another (`Fast` / C 0.97-0.99, `Reference` / C 0.99-1.05, both backends). At 1 µs the engines' own cost shows: CDirect `Fast` / C 0.82, `Reference` / C 1.16; Gablonsky 0.93 and 1.00.
+- **16 threads against C.** CDirect: 1.11 at 1 µs (slower), 0.30 at 10 µs, 0.19 at 50 µs (3.3x and 5.3x faster than C). Gablonsky `parallel_batch`: 0.59, 0.19, 0.15 (1.7x, 5.3x, 6.7x). Gablonsky `parallel`: 2.32, 0.88, 0.52.
+- **Best thread count.** CDirect: 4 at 1 µs (0.63 of C's time, 0.77 of `Fast` serial's), 8 at 10 µs (0.30; 16 threads 0.30 as well), 16 at 50 µs. `parallel_batch`: 4 at 1 µs (0.51 of C), 16 at 10 and 50 µs. `parallel`: 4 at 1 and 10 µs (0.76 and 0.53 of C), 8 at 50 µs (0.40); it does not scale past 4-8 threads because a rectangle has only 2·maxi points.
+- **Break-even** (best thread count; no row slower than `Fast` serial unless stated). CDirect: 4 threads from about 1 µs (0.77 of serial; at 0.5 µs 1.01, 6 of 12 rows slower; at 0.3 µs 1.46), 16 threads from about 2 µs (0.71; 1.34 at 1 µs). `parallel_batch`: 4 threads from 0.5-1 µs (0.87 at 0.5 µs with 1 of 8 rows slower, 0.55 at 1 µs), 16 threads from 1 µs (0.64). `parallel`: geometric mean below 1 on 4 threads from 1 µs (0.82), but the `GablonskyLocallyBiased` d = 5 rows stay slower than serial up to 2 µs; every row wins from 5 µs; 16 threads only from 10 µs (0.89).
+- **Overhead.** A 1-thread pool costs 0-8% over serial from 1 µs up (`par 1t / Fast` 1.00-1.08) and 11-18% at 0.3-0.5 µs. `min_parallel_evals` = 1 at 1 µs does not help CDirect (0.78 / 0.98 / 1.36 of serial on 4 / 8 / 16 threads against 0.77 / 0.87 / 1.34 with the default), helps Gablonsky `parallel` (0.74 / 0.90 / 2.36 against 0.82 / 1.20 / 2.49) and leaves `parallel_batch` unchanged (its batches have at least 4 points).
+- **Dimension and budget.** Gablonsky `parallel` gains more at d = 10 than at d = 5 (10 µs, 4 threads: `par / Fast` 0.35-0.56 against 0.51-0.77), because a rectangle has more points to share; CDirect and `parallel_batch` depend only weakly on d and not on `max_feval` (2000 or 5000).
+- **Wasted calls (CDirect).** 0.0-0.2% of the objective calls (`Original`, d = 5: 0.1% and 0.2%; all other rows 0.0%).
+
+### 5.1 Method
+
+- **Rows.** CDirect: `LocallyBiased`, `Original`, `Randomized` x d in {5, 10} x `max_feval` in {2000, 5000} (12 rows). Gablonsky: `GablonskyLocallyBiased`, `GablonskyOriginal` x d in {5, 10} x `max_feval` in {2000, 5000} (8 rows, each in the modes `parallel` and `parallel_batch`). Box `[-5, 5]^d`, `magic_eps` 1e-4, `min_parallel_evals` at its default of 4; the last group of each table (1 µs) repeats the 1 µs rows with `min_parallel_evals` = 1 to show the overhead of parallelising small batches.
+- **Columns.** C serial (`cdirect` / `direct_optimize`, in-process through an `extern "C"` callback into the same Rust objective, as in Sections 3-4), `Reference` serial, `Fast` serial, and `Fast` parallel on rayon pools of 1, 4, 8 and 16 threads (`par Nt`; Gablonsky `parallel_batch`: `batch Nt`). All thread counts run in one process: one `rayon::ThreadPool` per count, each run is `pool.install(|| direct_optimize(..))`, and the library's `par_chunks` calls run inside the installed pool (1 thread: the parallel machinery on a single worker). Ratios are ratios of times, below 1 is faster: `par Nt / C` is parallel `Fast` over C serial, `par Nt / Fast` over `Fast` serial. `wasted calls` (CDirect) is the share of objective calls beyond the counted `nfev` (discarded speculation, measured in a separate counted run: it does not depend on the objective cost or the thread count).
+- **Objective.** A shifted sphere `sum (x_i - 0.3)^2` plus a deterministic spin (a fixed number of iterations of a 24-chain floating-point multiply-add loop, result discarded through `black_box`), so the value is a pure function of `x` and all columns see the same cost per call. C calls the identical Rust function through the callback, so the cost is equal by construction; the callback itself is not measurable: the difference between a call through the C entry (with its call counter) and a direct call is -2 to -1 ns per call (noise about 3 ns), under 0.2% of a 1 µs call. The spin count is calibrated once per run for every cost level; the calibration tables below give the measured µs per call on one thread and with 4, 8 and 16 threads running the objective at the same time.
+- **SMT.** The CPU has 8 cores and 16 hardware threads. With all 16 busy a call takes 1.6-2.0x (typically 1.75x) as long as on one thread (two threads on a core share its execution ports, and the clock can drop with all cores active; the two effects are not separated here), with 8 busy 1.2-1.5x (typically 1.25x), with 4 busy 1.0-1.35x (calibration tables; the calibration itself varies by about 10% between runs). So 16 threads deliver about 9x the throughput of one, 8 threads about 6.5x; the 16-thread columns cannot reach 16x. An objective that uses a core less heavily than this loop would scale better on SMT, a heavier one worse.
+- **Timing.** Per row the columns run in a rotating, alternately reversed order in every repetition (so they see the same machine state); the first repetition is a warm-up and dropped; the tables show the median of 15 repetitions (cost sweep in 5.4: 9). Load gate before every block: no cargo or rustc process, 1-min load average at most 3 (`uptime`); loads are in Section 2. The `after` loads include the run itself.
+
+Commands (from the repository root; `PERF_REPS` repetitions per row, `PERF_ONLY=<text>` filters rows by label such as `LocallyBiased d=5 mf=2000 c=10us`, `PERF_COSTS=<µs list>` sets the cost levels, default `1,10,50`; without `--features nlopt-compare` there is no C column):
+
+```sh
+PERF_REPS=15 cargo test --release --features nlopt-compare --test perf_parallel -- --ignored --nocapture perf_parallel_cdirect
+PERF_REPS=15 cargo test --release --features nlopt-compare --test perf_parallel -- --ignored --nocapture perf_parallel_gablonsky
+# cost sweep around the break-even point (Section 5.4)
+PERF_REPS=9 PERF_COSTS=0.3,0.5,2,5 cargo test --release --features nlopt-compare --test perf_parallel -- --ignored --nocapture perf_parallel_cdirect   # and perf_parallel_gablonsky
+```
+
+### 5.2 CDirect
+
+Calibration of this run (target µs; spin iterations; measured µs per call on one thread for d = 5 and d = 10, and the mean per call with 4, 8, 16 threads busy):
+
+| target µs | spin iterations | µs/call, 1 thread (d=5) | d=10 | µs/call, 4 threads busy | 8 busy | 16 busy |
+|---|---|---|---|---|---|---|
+| 1 | 395 | 0.87 | 1.01 | 0.94 | 1.09 | 1.49 |
+| 10 | 4370 | 9.75 | 9.12 | 9.98 | 11.66 | 15.61 |
+| 50 | 24306 | 52.67 | 50.93 | 71.06 | 66.43 | 86.82 |
+
+For every group the first table has the times in ms (`par Nt`: `Fast` parallel on N threads) and the serial ratios, the second the ratios of the parallel times.
+
+#### Objective ~1 µs (measured 0.87 µs/call at d=5, 1.01 at d=10), `min_parallel_evals` = 4
+
+| algorithm | d | evals | nfev | C ms | Reference ms | Fast ms | par 1t ms | par 4t ms | par 8t ms | par 16t ms | Reference/C | Fast/C | wasted calls |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| LocallyBiased | 5 | 2000 | 2000 | 2.84 | 2.97 | 2.27 | 2.33 | 1.58 | 1.70 | 2.45 | 1.04 | 0.80 | 0.0% |
+| LocallyBiased | 5 | 5000 | 5000 | 7.43 | 8.37 | 5.77 | 5.91 | 5.03 | 6.05 | 8.16 | 1.13 | 0.78 | 0.0% |
+| LocallyBiased | 10 | 2000 | 2000 | 2.89 | 3.22 | 2.37 | 2.42 | 1.48 | 1.54 | 2.08 | 1.11 | 0.82 | 0.0% |
+| LocallyBiased | 10 | 5000 | 5000 | 7.67 | 8.98 | 6.27 | 6.50 | 3.97 | 4.09 | 7.60 | 1.17 | 0.82 | 0.0% |
+| Original | 5 | 2000 | 2000 | 2.63 | 3.03 | 2.26 | 2.38 | 2.21 | 2.87 | 3.20 | 1.15 | 0.86 | 0.1% |
+| Original | 5 | 5000 | 5000 | 7.33 | 8.02 | 6.44 | 6.83 | 3.79 | 4.39 | 5.78 | 1.09 | 0.88 | 0.2% |
+| Original | 10 | 2000 | 2000 | 2.83 | 3.27 | 2.35 | 2.69 | 2.02 | 2.83 | 3.51 | 1.15 | 0.83 | 0.0% |
+| Original | 10 | 5000 | 5000 | 7.26 | 7.70 | 5.80 | 6.31 | 3.81 | 4.07 | 6.34 | 1.06 | 0.80 | 0.0% |
+| Randomized | 5 | 2000 | 2000 | 2.76 | 3.35 | 2.17 | 2.51 | 1.65 | 1.81 | 3.50 | 1.21 | 0.78 | 0.0% |
+| Randomized | 5 | 5000 | 5000 | 7.05 | 9.34 | 6.17 | 6.70 | 5.25 | 6.68 | 8.52 | 1.32 | 0.87 | 0.0% |
+| Randomized | 10 | 2000 | 2000 | 2.78 | 3.38 | 2.30 | 2.56 | 2.00 | 2.14 | 5.82 | 1.22 | 0.83 | 0.0% |
+| Randomized | 10 | 5000 | 5000 | 7.48 | 9.68 | 6.08 | 6.90 | 5.90 | 5.40 | 11.2 | 1.29 | 0.81 | 0.0% |
+
+| algorithm | d | evals | par 1t / C | par 4t / C | par 8t / C | par 16t / C | par 1t / Fast | par 4t / Fast | par 8t / Fast | par 16t / Fast |
+|---|---|---|---|---|---|---|---|---|---|---|
+| LocallyBiased | 5 | 2000 | 0.82 | 0.56 | 0.60 | 0.86 | 1.03 | 0.70 | 0.75 | 1.08 |
+| LocallyBiased | 5 | 5000 | 0.80 | 0.68 | 0.81 | 1.10 | 1.03 | 0.87 | 1.05 | 1.42 |
+| LocallyBiased | 10 | 2000 | 0.84 | 0.51 | 0.53 | 0.72 | 1.02 | 0.62 | 0.65 | 0.88 |
+| LocallyBiased | 10 | 5000 | 0.85 | 0.52 | 0.53 | 0.99 | 1.04 | 0.63 | 0.65 | 1.21 |
+| Original | 5 | 2000 | 0.90 | 0.84 | 1.09 | 1.21 | 1.05 | 0.98 | 1.27 | 1.41 |
+| Original | 5 | 5000 | 0.93 | 0.52 | 0.60 | 0.79 | 1.06 | 0.59 | 0.68 | 0.90 |
+| Original | 10 | 2000 | 0.95 | 0.71 | 1.00 | 1.24 | 1.14 | 0.86 | 1.20 | 1.49 |
+| Original | 10 | 5000 | 0.87 | 0.53 | 0.56 | 0.87 | 1.09 | 0.66 | 0.70 | 1.09 |
+| Randomized | 5 | 2000 | 0.91 | 0.60 | 0.65 | 1.27 | 1.16 | 0.76 | 0.83 | 1.62 |
+| Randomized | 5 | 5000 | 0.95 | 0.74 | 0.95 | 1.21 | 1.09 | 0.85 | 1.08 | 1.38 |
+| Randomized | 10 | 2000 | 0.92 | 0.72 | 0.77 | 2.10 | 1.11 | 0.87 | 0.93 | 2.52 |
+| Randomized | 10 | 5000 | 0.92 | 0.79 | 0.72 | 1.49 | 1.14 | 0.97 | 0.89 | 1.83 |
+
+#### Objective ~10 µs (measured 9.75 µs/call at d=5, 9.12 at d=10), `min_parallel_evals` = 4
+
+| algorithm | d | evals | nfev | C ms | Reference ms | Fast ms | par 1t ms | par 4t ms | par 8t ms | par 16t ms | Reference/C | Fast/C | wasted calls |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| LocallyBiased | 5 | 2000 | 2000 | 21.4 | 21.9 | 20.6 | 21.0 | 6.83 | 5.27 | 5.95 | 1.02 | 0.96 | 0.0% |
+| LocallyBiased | 5 | 5000 | 5000 | 52.4 | 51.7 | 50.5 | 48.7 | 16.7 | 15.8 | 15.6 | 0.99 | 0.96 | 0.0% |
+| LocallyBiased | 10 | 2000 | 2000 | 20.7 | 20.5 | 19.1 | 19.8 | 6.70 | 5.42 | 4.97 | 0.99 | 0.92 | 0.0% |
+| LocallyBiased | 10 | 5000 | 5000 | 51.5 | 53.4 | 51.0 | 50.9 | 18.2 | 15.8 | 13.9 | 1.04 | 0.99 | 0.0% |
+| Original | 5 | 2000 | 2000 | 20.8 | 22.8 | 22.2 | 20.9 | 7.17 | 6.19 | 6.43 | 1.10 | 1.07 | 0.1% |
+| Original | 5 | 5000 | 5000 | 53.5 | 57.4 | 51.0 | 49.6 | 18.8 | 13.9 | 13.0 | 1.07 | 0.95 | 0.2% |
+| Original | 10 | 2000 | 2000 | 20.5 | 21.7 | 21.5 | 21.1 | 8.43 | 6.90 | 6.56 | 1.06 | 1.05 | 0.0% |
+| Original | 10 | 5000 | 5000 | 52.9 | 57.3 | 51.9 | 52.3 | 17.7 | 14.8 | 13.8 | 1.08 | 0.98 | 0.0% |
+| Randomized | 5 | 2000 | 2000 | 21.3 | 22.5 | 20.9 | 19.6 | 6.91 | 6.15 | 6.72 | 1.06 | 0.98 | 0.0% |
+| Randomized | 5 | 5000 | 5000 | 51.9 | 59.3 | 53.8 | 53.2 | 19.2 | 18.4 | 18.2 | 1.14 | 1.04 | 0.0% |
+| Randomized | 10 | 2000 | 2000 | 20.7 | 20.6 | 19.4 | 19.9 | 7.65 | 6.44 | 9.14 | 0.99 | 0.94 | 0.0% |
+| Randomized | 10 | 5000 | 5000 | 53.9 | 55.9 | 51.5 | 55.0 | 19.6 | 18.3 | 19.0 | 1.04 | 0.96 | 0.0% |
+
+| algorithm | d | evals | par 1t / C | par 4t / C | par 8t / C | par 16t / C | par 1t / Fast | par 4t / Fast | par 8t / Fast | par 16t / Fast |
+|---|---|---|---|---|---|---|---|---|---|---|
+| LocallyBiased | 5 | 2000 | 0.98 | 0.32 | 0.25 | 0.28 | 1.02 | 0.33 | 0.26 | 0.29 |
+| LocallyBiased | 5 | 5000 | 0.93 | 0.32 | 0.30 | 0.30 | 0.97 | 0.33 | 0.31 | 0.31 |
+| LocallyBiased | 10 | 2000 | 0.96 | 0.32 | 0.26 | 0.24 | 1.04 | 0.35 | 0.28 | 0.26 |
+| LocallyBiased | 10 | 5000 | 0.99 | 0.35 | 0.31 | 0.27 | 1.00 | 0.36 | 0.31 | 0.27 |
+| Original | 5 | 2000 | 1.01 | 0.34 | 0.30 | 0.31 | 0.94 | 0.32 | 0.28 | 0.29 |
+| Original | 5 | 5000 | 0.93 | 0.35 | 0.26 | 0.24 | 0.97 | 0.37 | 0.27 | 0.25 |
+| Original | 10 | 2000 | 1.03 | 0.41 | 0.34 | 0.32 | 0.98 | 0.39 | 0.32 | 0.31 |
+| Original | 10 | 5000 | 0.99 | 0.33 | 0.28 | 0.26 | 1.01 | 0.34 | 0.28 | 0.27 |
+| Randomized | 5 | 2000 | 0.92 | 0.32 | 0.29 | 0.32 | 0.94 | 0.33 | 0.29 | 0.32 |
+| Randomized | 5 | 5000 | 1.02 | 0.37 | 0.35 | 0.35 | 0.99 | 0.36 | 0.34 | 0.34 |
+| Randomized | 10 | 2000 | 0.96 | 0.37 | 0.31 | 0.44 | 1.03 | 0.39 | 0.33 | 0.47 |
+| Randomized | 10 | 5000 | 1.02 | 0.36 | 0.34 | 0.35 | 1.07 | 0.38 | 0.35 | 0.37 |
+
+#### Objective ~50 µs (measured 52.67 µs/call at d=5, 50.93 at d=10), `min_parallel_evals` = 4
+
+| algorithm | d | evals | nfev | C ms | Reference ms | Fast ms | par 1t ms | par 4t ms | par 8t ms | par 16t ms | Reference/C | Fast/C | wasted calls |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| LocallyBiased | 5 | 2000 | 2000 | 118 | 113 | 107 | 112 | 40.2 | 30.1 | 20.7 | 0.96 | 0.91 | 0.0% |
+| LocallyBiased | 5 | 5000 | 5000 | 287 | 284 | 280 | 282 | 91.6 | 64.7 | 46.3 | 0.99 | 0.97 | 0.0% |
+| LocallyBiased | 10 | 2000 | 2000 | 110 | 115 | 108 | 110 | 38.0 | 28.0 | 20.2 | 1.04 | 0.98 | 0.0% |
+| LocallyBiased | 10 | 5000 | 5000 | 276 | 273 | 270 | 267 | 93.8 | 67.1 | 47.2 | 0.99 | 0.98 | 0.0% |
+| Original | 5 | 2000 | 2000 | 104 | 104 | 99.8 | 103 | 33.6 | 22.6 | 17.4 | 1.00 | 0.96 | 0.1% |
+| Original | 5 | 5000 | 5000 | 262 | 257 | 258 | 264 | 79.2 | 50.6 | 37.9 | 0.98 | 0.99 | 0.2% |
+| Original | 10 | 2000 | 2000 | 103 | 103 | 101 | 104 | 32.8 | 23.0 | 17.7 | 1.00 | 0.98 | 0.0% |
+| Original | 10 | 5000 | 5000 | 257 | 253 | 252 | 255 | 79.4 | 50.6 | 39.1 | 0.98 | 0.98 | 0.0% |
+| Randomized | 5 | 2000 | 2000 | 104 | 102 | 102 | 102 | 39.0 | 31.3 | 24.1 | 0.98 | 0.98 | 0.0% |
+| Randomized | 5 | 5000 | 5000 | 255 | 255 | 252 | 255 | 90.5 | 69.5 | 52.9 | 1.00 | 0.99 | 0.0% |
+| Randomized | 10 | 2000 | 2000 | 106 | 103 | 101 | 102 | 41.4 | 34.9 | 28.7 | 0.97 | 0.96 | 0.0% |
+| Randomized | 10 | 5000 | 5000 | 261 | 255 | 253 | 256 | 97.4 | 77.1 | 59.0 | 0.98 | 0.97 | 0.0% |
+
+| algorithm | d | evals | par 1t / C | par 4t / C | par 8t / C | par 16t / C | par 1t / Fast | par 4t / Fast | par 8t / Fast | par 16t / Fast |
+|---|---|---|---|---|---|---|---|---|---|---|
+| LocallyBiased | 5 | 2000 | 0.95 | 0.34 | 0.26 | 0.18 | 1.04 | 0.38 | 0.28 | 0.19 |
+| LocallyBiased | 5 | 5000 | 0.98 | 0.32 | 0.23 | 0.16 | 1.01 | 0.33 | 0.23 | 0.17 |
+| LocallyBiased | 10 | 2000 | 1.01 | 0.35 | 0.25 | 0.18 | 1.03 | 0.35 | 0.26 | 0.19 |
+| LocallyBiased | 10 | 5000 | 0.97 | 0.34 | 0.24 | 0.17 | 0.99 | 0.35 | 0.25 | 0.17 |
+| Original | 5 | 2000 | 1.00 | 0.32 | 0.22 | 0.17 | 1.03 | 0.34 | 0.23 | 0.17 |
+| Original | 5 | 5000 | 1.01 | 0.30 | 0.19 | 0.14 | 1.02 | 0.31 | 0.20 | 0.15 |
+| Original | 10 | 2000 | 1.01 | 0.32 | 0.22 | 0.17 | 1.02 | 0.32 | 0.23 | 0.17 |
+| Original | 10 | 5000 | 0.99 | 0.31 | 0.20 | 0.15 | 1.01 | 0.32 | 0.20 | 0.16 |
+| Randomized | 5 | 2000 | 0.98 | 0.37 | 0.30 | 0.23 | 1.00 | 0.38 | 0.31 | 0.24 |
+| Randomized | 5 | 5000 | 1.00 | 0.35 | 0.27 | 0.21 | 1.01 | 0.36 | 0.28 | 0.21 |
+| Randomized | 10 | 2000 | 0.96 | 0.39 | 0.33 | 0.27 | 1.00 | 0.41 | 0.35 | 0.28 |
+| Randomized | 10 | 5000 | 0.98 | 0.37 | 0.30 | 0.23 | 1.01 | 0.38 | 0.30 | 0.23 |
+
+#### Objective ~1 µs (measured 0.87 µs/call at d=5, 1.01 at d=10), `min_parallel_evals` = 1
+
+| algorithm | d | evals | nfev | C ms | Reference ms | Fast ms | par 1t ms | par 4t ms | par 8t ms | par 16t ms | Reference/C | Fast/C | wasted calls |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| LocallyBiased | 5 | 2000 | 2000 | 2.55 | 2.81 | 2.06 | 2.38 | 1.54 | 1.80 | 2.06 | 1.10 | 0.81 | 0.0% |
+| LocallyBiased | 5 | 5000 | 5000 | 6.93 | 7.67 | 5.50 | 5.79 | 4.75 | 6.25 | 7.68 | 1.11 | 0.79 | 0.0% |
+| LocallyBiased | 10 | 2000 | 2000 | 2.47 | 2.72 | 2.13 | 2.30 | 1.55 | 1.62 | 1.84 | 1.10 | 0.86 | 0.0% |
+| LocallyBiased | 10 | 5000 | 5000 | 6.43 | 7.73 | 5.50 | 5.60 | 3.78 | 4.87 | 5.45 | 1.20 | 0.85 | 0.0% |
+| Original | 5 | 2000 | 2000 | 2.47 | 2.83 | 2.24 | 2.38 | 2.21 | 2.96 | 3.31 | 1.14 | 0.90 | 0.1% |
+| Original | 5 | 5000 | 5000 | 6.57 | 6.97 | 5.37 | 5.74 | 3.36 | 4.75 | 6.39 | 1.06 | 0.82 | 0.2% |
+| Original | 10 | 2000 | 2000 | 2.66 | 3.07 | 2.23 | 2.40 | 2.00 | 2.77 | 3.57 | 1.15 | 0.84 | 0.0% |
+| Original | 10 | 5000 | 5000 | 6.94 | 7.99 | 6.41 | 6.81 | 4.22 | 5.35 | 6.52 | 1.15 | 0.92 | 0.0% |
+| Randomized | 5 | 2000 | 2000 | 2.50 | 3.01 | 2.15 | 2.38 | 1.67 | 1.89 | 3.84 | 1.20 | 0.86 | 0.0% |
+| Randomized | 5 | 5000 | 5000 | 6.78 | 8.42 | 5.70 | 5.98 | 5.12 | 6.83 | 8.91 | 1.24 | 0.84 | 0.0% |
+| Randomized | 10 | 2000 | 2000 | 2.59 | 3.40 | 2.22 | 2.45 | 1.72 | 2.05 | 5.59 | 1.31 | 0.86 | 0.0% |
+| Randomized | 10 | 5000 | 5000 | 6.80 | 8.97 | 5.55 | 6.06 | 4.23 | 5.71 | 9.31 | 1.32 | 0.82 | 0.0% |
+
+| algorithm | d | evals | par 1t / C | par 4t / C | par 8t / C | par 16t / C | par 1t / Fast | par 4t / Fast | par 8t / Fast | par 16t / Fast |
+|---|---|---|---|---|---|---|---|---|---|---|
+| LocallyBiased | 5 | 2000 | 0.93 | 0.60 | 0.71 | 0.81 | 1.16 | 0.75 | 0.88 | 1.00 |
+| LocallyBiased | 5 | 5000 | 0.84 | 0.69 | 0.90 | 1.11 | 1.05 | 0.86 | 1.14 | 1.40 |
+| LocallyBiased | 10 | 2000 | 0.93 | 0.63 | 0.66 | 0.75 | 1.08 | 0.73 | 0.76 | 0.87 |
+| LocallyBiased | 10 | 5000 | 0.87 | 0.59 | 0.76 | 0.85 | 1.02 | 0.69 | 0.89 | 0.99 |
+| Original | 5 | 2000 | 0.96 | 0.89 | 1.19 | 1.34 | 1.06 | 0.99 | 1.32 | 1.48 |
+| Original | 5 | 5000 | 0.87 | 0.51 | 0.72 | 0.97 | 1.07 | 0.63 | 0.89 | 1.19 |
+| Original | 10 | 2000 | 0.90 | 0.75 | 1.04 | 1.34 | 1.08 | 0.90 | 1.24 | 1.60 |
+| Original | 10 | 5000 | 0.98 | 0.61 | 0.77 | 0.94 | 1.06 | 0.66 | 0.84 | 1.02 |
+| Randomized | 5 | 2000 | 0.95 | 0.67 | 0.76 | 1.54 | 1.11 | 0.77 | 0.88 | 1.79 |
+| Randomized | 5 | 5000 | 0.88 | 0.76 | 1.01 | 1.31 | 1.05 | 0.90 | 1.20 | 1.56 |
+| Randomized | 10 | 2000 | 0.95 | 0.66 | 0.79 | 2.16 | 1.10 | 0.78 | 0.92 | 2.52 |
+| Randomized | 10 | 5000 | 0.89 | 0.62 | 0.84 | 1.37 | 1.09 | 0.76 | 1.03 | 1.68 |
+Geometric means over the 12 rows of each group (`best threads`: the thread count with the smallest `par / Fast` mean; the last column counts the rows in which that thread count is slower than `Fast` serial):
+
+| cost µs | min_parallel_evals | mode | Reference/C | Fast/C | par 1t / C | par 4t / C | par 8t / C | par 16t / C | par 1t / Fast | par 4t / Fast | par 8t / Fast | par 16t / Fast | best threads | rows slower than Fast serial at best |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 4 | parallel | 1.16 | 0.82 | 0.89 | 0.63 | 0.71 | 1.11 | 1.08 | 0.77 | 0.87 | 1.34 | 4 | 0/12 |
+| 10 | 4 | parallel | 1.05 | 0.98 | 0.98 | 0.35 | 0.30 | 0.30 | 1.00 | 0.35 | 0.30 | 0.31 | 8 | 0/12 |
+| 50 | 4 | parallel | 0.99 | 0.97 | 0.99 | 0.34 | 0.25 | 0.19 | 1.02 | 0.35 | 0.26 | 0.19 | 16 | 0/12 |
+| 1 | 1 | parallel | 1.17 | 0.85 | 0.91 | 0.66 | 0.83 | 1.15 | 1.08 | 0.78 | 0.98 | 1.36 | 4 | 0/12 |
+
+### 5.3 Gablonsky
+
+`parallel` evaluates the 2·maxi points of one rectangle concurrently (`par Nt`); `parallel_batch` evaluates all rectangles of an iteration in one batch (`batch Nt`). Calibration of this run:
+
+| target µs | spin iterations | µs/call, 1 thread (d=5) | d=10 | µs/call, 4 threads busy | 8 busy | 16 busy |
+|---|---|---|---|---|---|---|
+| 1 | 489 | 1.00 | 1.02 | 1.14 | 1.25 | 1.76 |
+| 10 | 4626 | 9.43 | 9.76 | 11.01 | 11.71 | 16.79 |
+| 50 | 24252 | 49.56 | 49.74 | 53.27 | 59.64 | 86.95 |
+
+#### Objective ~1 µs (measured 1.00 µs/call at d=5, 1.02 at d=10), `min_parallel_evals` = 4
+
+| algorithm | d | evals | nfev | C ms | Reference ms | Fast ms | par 1t ms | par 4t ms | par 8t ms | par 16t ms | batch 1t ms | batch 4t ms | batch 8t ms | batch 16t ms | Reference/C | Fast/C |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| GablonskyLocallyBiased | 5 | 2000 | 2019 | 2.50 | 2.49 | 2.41 | 2.55 | 2.64 | 6.27 | 11.4 | 2.56 | 1.29 | 1.36 | 1.58 | 1.00 | 0.96 |
+| GablonskyLocallyBiased | 5 | 5000 | 5007 | 6.40 | 6.42 | 6.03 | 6.27 | 7.23 | 14.7 | 28.4 | 6.33 | 3.64 | 3.48 | 3.38 | 1.00 | 0.94 |
+| GablonskyLocallyBiased | 10 | 2000 | 2043 | 2.55 | 2.50 | 2.40 | 2.48 | 1.55 | 2.06 | 4.36 | 2.48 | 1.27 | 1.29 | 1.40 | 0.98 | 0.94 |
+| GablonskyLocallyBiased | 10 | 5000 | 5021 | 7.04 | 6.85 | 6.02 | 6.39 | 4.66 | 5.96 | 14.7 | 6.26 | 3.09 | 3.20 | 3.53 | 0.97 | 0.86 |
+| GablonskyOriginal | 5 | 2000 | 2045 | 2.57 | 2.64 | 2.52 | 2.54 | 2.35 | 3.36 | 7.93 | 2.54 | 1.53 | 1.91 | 1.84 | 1.03 | 0.98 |
+| GablonskyOriginal | 5 | 5000 | 5301 | 7.06 | 7.16 | 6.27 | 6.52 | 5.89 | 8.34 | 18.4 | 6.48 | 3.03 | 3.86 | 4.12 | 1.01 | 0.89 |
+| GablonskyOriginal | 10 | 2000 | 2069 | 2.57 | 2.56 | 2.47 | 2.57 | 1.50 | 1.62 | 2.59 | 2.64 | 1.40 | 1.72 | 1.86 | 1.00 | 0.96 |
+| GablonskyOriginal | 10 | 5000 | 5691 | 7.43 | 7.58 | 6.78 | 6.85 | 3.97 | 4.60 | 10.6 | 6.88 | 3.65 | 3.90 | 4.16 | 1.02 | 0.91 |
+
+| algorithm | d | evals | mode | par 1t / C | par 4t / C | par 8t / C | par 16t / C | par 1t / Fast | par 4t / Fast | par 8t / Fast | par 16t / Fast |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| GablonskyLocallyBiased | 5 | 2000 | parallel | 1.02 | 1.06 | 2.50 | 4.56 | 1.06 | 1.10 | 2.60 | 4.74 |
+| GablonskyLocallyBiased | 5 | 2000 | parallel_batch | 1.02 | 0.52 | 0.55 | 0.63 | 1.06 | 0.54 | 0.57 | 0.66 |
+| GablonskyLocallyBiased | 5 | 5000 | parallel | 0.98 | 1.13 | 2.30 | 4.44 | 1.04 | 1.20 | 2.44 | 4.71 |
+| GablonskyLocallyBiased | 5 | 5000 | parallel_batch | 0.99 | 0.57 | 0.54 | 0.53 | 1.05 | 0.60 | 0.58 | 0.56 |
+| GablonskyLocallyBiased | 10 | 2000 | parallel | 0.97 | 0.61 | 0.81 | 1.71 | 1.03 | 0.65 | 0.86 | 1.82 |
+| GablonskyLocallyBiased | 10 | 2000 | parallel_batch | 0.97 | 0.50 | 0.51 | 0.55 | 1.03 | 0.53 | 0.54 | 0.58 |
+| GablonskyLocallyBiased | 10 | 5000 | parallel | 0.91 | 0.66 | 0.85 | 2.08 | 1.06 | 0.77 | 0.99 | 2.43 |
+| GablonskyLocallyBiased | 10 | 5000 | parallel_batch | 0.89 | 0.44 | 0.45 | 0.50 | 1.04 | 0.51 | 0.53 | 0.59 |
+| GablonskyOriginal | 5 | 2000 | parallel | 0.99 | 0.91 | 1.31 | 3.08 | 1.01 | 0.93 | 1.33 | 3.15 |
+| GablonskyOriginal | 5 | 2000 | parallel_batch | 0.99 | 0.60 | 0.74 | 0.71 | 1.01 | 0.61 | 0.76 | 0.73 |
+| GablonskyOriginal | 5 | 5000 | parallel | 0.92 | 0.83 | 1.18 | 2.60 | 1.04 | 0.94 | 1.33 | 2.93 |
+| GablonskyOriginal | 5 | 5000 | parallel_batch | 0.92 | 0.43 | 0.55 | 0.58 | 1.03 | 0.48 | 0.62 | 0.66 |
+| GablonskyOriginal | 10 | 2000 | parallel | 1.00 | 0.58 | 0.63 | 1.01 | 1.04 | 0.61 | 0.65 | 1.05 |
+| GablonskyOriginal | 10 | 2000 | parallel_batch | 1.03 | 0.54 | 0.67 | 0.72 | 1.07 | 0.57 | 0.69 | 0.75 |
+| GablonskyOriginal | 10 | 5000 | parallel | 0.92 | 0.53 | 0.62 | 1.43 | 1.01 | 0.59 | 0.68 | 1.56 |
+| GablonskyOriginal | 10 | 5000 | parallel_batch | 0.93 | 0.49 | 0.52 | 0.56 | 1.01 | 0.54 | 0.57 | 0.61 |
+
+#### Objective ~10 µs (measured 9.43 µs/call at d=5, 9.76 at d=10), `min_parallel_evals` = 4
+
+| algorithm | d | evals | nfev | C ms | Reference ms | Fast ms | par 1t ms | par 4t ms | par 8t ms | par 16t ms | batch 1t ms | batch 4t ms | batch 8t ms | batch 16t ms | Reference/C | Fast/C |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| GablonskyLocallyBiased | 5 | 2000 | 2019 | 20.6 | 20.4 | 20.4 | 20.3 | 15.7 | 18.1 | 29.5 | 20.7 | 6.05 | 4.49 | 4.44 | 0.99 | 0.99 |
+| GablonskyLocallyBiased | 5 | 5000 | 5007 | 50.6 | 49.2 | 49.7 | 48.8 | 38.2 | 42.4 | 79.5 | 51.0 | 16.4 | 11.8 | 10.9 | 0.97 | 0.98 |
+| GablonskyLocallyBiased | 10 | 2000 | 2043 | 20.3 | 20.0 | 20.3 | 20.2 | 11.1 | 12.8 | 15.4 | 20.7 | 6.39 | 4.40 | 3.79 | 0.98 | 1.00 |
+| GablonskyLocallyBiased | 10 | 5000 | 5021 | 50.5 | 50.6 | 48.4 | 50.5 | 26.9 | 28.5 | 46.5 | 51.6 | 15.6 | 11.0 | 9.30 | 1.00 | 0.96 |
+| GablonskyOriginal | 5 | 2000 | 2045 | 20.7 | 20.8 | 20.7 | 20.8 | 12.1 | 15.2 | 21.4 | 20.5 | 6.60 | 4.80 | 4.38 | 1.00 | 1.00 |
+| GablonskyOriginal | 5 | 5000 | 5301 | 53.7 | 54.0 | 52.1 | 52.5 | 26.8 | 31.8 | 48.8 | 53.9 | 16.9 | 11.4 | 9.48 | 1.00 | 0.97 |
+| GablonskyOriginal | 10 | 2000 | 2069 | 20.5 | 20.5 | 20.1 | 20.1 | 7.08 | 6.16 | 8.85 | 20.4 | 6.43 | 4.89 | 3.98 | 1.00 | 0.98 |
+| GablonskyOriginal | 10 | 5000 | 5691 | 56.6 | 56.7 | 55.8 | 55.5 | 19.9 | 19.4 | 30.9 | 56.6 | 17.6 | 11.8 | 9.86 | 1.00 | 0.98 |
+
+| algorithm | d | evals | mode | par 1t / C | par 4t / C | par 8t / C | par 16t / C | par 1t / Fast | par 4t / Fast | par 8t / Fast | par 16t / Fast |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| GablonskyLocallyBiased | 5 | 2000 | parallel | 0.98 | 0.76 | 0.88 | 1.43 | 0.99 | 0.77 | 0.89 | 1.44 |
+| GablonskyLocallyBiased | 5 | 2000 | parallel_batch | 1.00 | 0.29 | 0.22 | 0.21 | 1.01 | 0.30 | 0.22 | 0.22 |
+| GablonskyLocallyBiased | 5 | 5000 | parallel | 0.96 | 0.76 | 0.84 | 1.57 | 0.98 | 0.77 | 0.85 | 1.60 |
+| GablonskyLocallyBiased | 5 | 5000 | parallel_batch | 1.01 | 0.32 | 0.23 | 0.22 | 1.02 | 0.33 | 0.24 | 0.22 |
+| GablonskyLocallyBiased | 10 | 2000 | parallel | 0.99 | 0.55 | 0.63 | 0.76 | 1.00 | 0.55 | 0.63 | 0.76 |
+| GablonskyLocallyBiased | 10 | 2000 | parallel_batch | 1.02 | 0.31 | 0.22 | 0.19 | 1.02 | 0.32 | 0.22 | 0.19 |
+| GablonskyLocallyBiased | 10 | 5000 | parallel | 1.00 | 0.53 | 0.56 | 0.92 | 1.04 | 0.56 | 0.59 | 0.96 |
+| GablonskyLocallyBiased | 10 | 5000 | parallel_batch | 1.02 | 0.31 | 0.22 | 0.18 | 1.07 | 0.32 | 0.23 | 0.19 |
+| GablonskyOriginal | 5 | 2000 | parallel | 1.00 | 0.58 | 0.73 | 1.03 | 1.00 | 0.58 | 0.73 | 1.03 |
+| GablonskyOriginal | 5 | 2000 | parallel_batch | 0.99 | 0.32 | 0.23 | 0.21 | 0.99 | 0.32 | 0.23 | 0.21 |
+| GablonskyOriginal | 5 | 5000 | parallel | 0.98 | 0.50 | 0.59 | 0.91 | 1.01 | 0.51 | 0.61 | 0.94 |
+| GablonskyOriginal | 5 | 5000 | parallel_batch | 1.00 | 0.31 | 0.21 | 0.18 | 1.03 | 0.32 | 0.22 | 0.18 |
+| GablonskyOriginal | 10 | 2000 | parallel | 0.99 | 0.35 | 0.30 | 0.43 | 1.00 | 0.35 | 0.31 | 0.44 |
+| GablonskyOriginal | 10 | 2000 | parallel_batch | 1.00 | 0.31 | 0.24 | 0.19 | 1.02 | 0.32 | 0.24 | 0.20 |
+| GablonskyOriginal | 10 | 5000 | parallel | 0.98 | 0.35 | 0.34 | 0.54 | 1.00 | 0.36 | 0.35 | 0.55 |
+| GablonskyOriginal | 10 | 5000 | parallel_batch | 1.00 | 0.31 | 0.21 | 0.17 | 1.02 | 0.32 | 0.21 | 0.18 |
+
+#### Objective ~50 µs (measured 49.56 µs/call at d=5, 49.74 at d=10), `min_parallel_evals` = 4
+
+| algorithm | d | evals | nfev | C ms | Reference ms | Fast ms | par 1t ms | par 4t ms | par 8t ms | par 16t ms | batch 1t ms | batch 4t ms | batch 8t ms | batch 16t ms | Reference/C | Fast/C |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| GablonskyLocallyBiased | 5 | 2000 | 2019 | 105 | 103 | 102 | 102 | 64.9 | 64.3 | 95.4 | 105 | 35.6 | 26.9 | 20.1 | 0.98 | 0.97 |
+| GablonskyLocallyBiased | 5 | 5000 | 5007 | 257 | 253 | 262 | 252 | 162 | 156 | 220 | 255 | 82.6 | 58.9 | 42.6 | 0.98 | 1.02 |
+| GablonskyLocallyBiased | 10 | 2000 | 2043 | 106 | 103 | 103 | 105 | 49.0 | 39.9 | 46.3 | 105 | 35.8 | 25.6 | 19.0 | 0.97 | 0.97 |
+| GablonskyLocallyBiased | 10 | 5000 | 5021 | 258 | 255 | 251 | 253 | 119 | 99.0 | 149 | 258 | 84.7 | 59.2 | 43.8 | 0.99 | 0.97 |
+| GablonskyOriginal | 5 | 2000 | 2045 | 105 | 103 | 103 | 105 | 50.5 | 42.6 | 61.8 | 105 | 31.9 | 19.9 | 15.1 | 0.98 | 0.98 |
+| GablonskyOriginal | 5 | 5000 | 5301 | 268 | 269 | 267 | 269 | 118 | 97.9 | 147 | 274 | 78.1 | 47.9 | 35.0 | 1.00 | 1.00 |
+| GablonskyOriginal | 10 | 2000 | 2069 | 105 | 104 | 104 | 109 | 45.2 | 33.9 | 28.5 | 108 | 31.3 | 19.4 | 14.2 | 0.99 | 0.99 |
+| GablonskyOriginal | 10 | 5000 | 5691 | 291 | 288 | 290 | 294 | 115 | 80.4 | 95.9 | 290 | 82.1 | 49.4 | 36.7 | 0.99 | 1.00 |
+
+| algorithm | d | evals | mode | par 1t / C | par 4t / C | par 8t / C | par 16t / C | par 1t / Fast | par 4t / Fast | par 8t / Fast | par 16t / Fast |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| GablonskyLocallyBiased | 5 | 2000 | parallel | 0.97 | 0.62 | 0.61 | 0.91 | 1.01 | 0.64 | 0.63 | 0.94 |
+| GablonskyLocallyBiased | 5 | 2000 | parallel_batch | 1.00 | 0.34 | 0.26 | 0.19 | 1.03 | 0.35 | 0.26 | 0.20 |
+| GablonskyLocallyBiased | 5 | 5000 | parallel | 0.98 | 0.63 | 0.61 | 0.85 | 0.96 | 0.62 | 0.60 | 0.84 |
+| GablonskyLocallyBiased | 5 | 5000 | parallel_batch | 0.99 | 0.32 | 0.23 | 0.17 | 0.97 | 0.32 | 0.23 | 0.16 |
+| GablonskyLocallyBiased | 10 | 2000 | parallel | 0.98 | 0.46 | 0.38 | 0.44 | 1.02 | 0.48 | 0.39 | 0.45 |
+| GablonskyLocallyBiased | 10 | 2000 | parallel_batch | 0.99 | 0.34 | 0.24 | 0.18 | 1.02 | 0.35 | 0.25 | 0.18 |
+| GablonskyLocallyBiased | 10 | 5000 | parallel | 0.98 | 0.46 | 0.38 | 0.58 | 1.01 | 0.47 | 0.39 | 0.60 |
+| GablonskyLocallyBiased | 10 | 5000 | parallel_batch | 1.00 | 0.33 | 0.23 | 0.17 | 1.03 | 0.34 | 0.24 | 0.17 |
+| GablonskyOriginal | 5 | 2000 | parallel | 1.00 | 0.48 | 0.41 | 0.59 | 1.02 | 0.49 | 0.41 | 0.60 |
+| GablonskyOriginal | 5 | 2000 | parallel_batch | 1.00 | 0.30 | 0.19 | 0.14 | 1.02 | 0.31 | 0.19 | 0.15 |
+| GablonskyOriginal | 5 | 5000 | parallel | 1.00 | 0.44 | 0.36 | 0.55 | 1.01 | 0.44 | 0.37 | 0.55 |
+| GablonskyOriginal | 5 | 5000 | parallel_batch | 1.02 | 0.29 | 0.18 | 0.13 | 1.02 | 0.29 | 0.18 | 0.13 |
+| GablonskyOriginal | 10 | 2000 | parallel | 1.03 | 0.43 | 0.32 | 0.27 | 1.05 | 0.43 | 0.33 | 0.27 |
+| GablonskyOriginal | 10 | 2000 | parallel_batch | 1.02 | 0.30 | 0.18 | 0.13 | 1.03 | 0.30 | 0.19 | 0.14 |
+| GablonskyOriginal | 10 | 5000 | parallel | 1.01 | 0.40 | 0.28 | 0.33 | 1.01 | 0.40 | 0.28 | 0.33 |
+| GablonskyOriginal | 10 | 5000 | parallel_batch | 1.00 | 0.28 | 0.17 | 0.13 | 1.00 | 0.28 | 0.17 | 0.13 |
+
+#### Objective ~1 µs (measured 1.00 µs/call at d=5, 1.02 at d=10), `min_parallel_evals` = 1
+
+| algorithm | d | evals | nfev | C ms | Reference ms | Fast ms | par 1t ms | par 4t ms | par 8t ms | par 16t ms | batch 1t ms | batch 4t ms | batch 8t ms | batch 16t ms | Reference/C | Fast/C |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| GablonskyLocallyBiased | 5 | 2000 | 2019 | 2.55 | 2.48 | 2.39 | 2.58 | 2.14 | 3.11 | 9.64 | 2.48 | 1.25 | 1.32 | 1.51 | 0.98 | 0.94 |
+| GablonskyLocallyBiased | 5 | 5000 | 5007 | 6.09 | 6.12 | 5.88 | 6.22 | 5.42 | 7.45 | 24.3 | 6.05 | 3.06 | 3.49 | 3.34 | 1.00 | 0.96 |
+| GablonskyLocallyBiased | 10 | 2000 | 2043 | 2.49 | 2.52 | 2.30 | 2.44 | 1.75 | 1.79 | 3.93 | 2.54 | 1.19 | 1.39 | 1.44 | 1.01 | 0.92 |
+| GablonskyLocallyBiased | 10 | 5000 | 5021 | 6.63 | 6.62 | 5.72 | 5.98 | 4.08 | 4.83 | 13.7 | 6.10 | 2.89 | 2.68 | 3.27 | 1.00 | 0.86 |
+| GablonskyOriginal | 5 | 2000 | 2045 | 2.56 | 2.48 | 2.37 | 2.50 | 1.84 | 2.48 | 6.70 | 2.41 | 1.53 | 1.68 | 2.02 | 0.97 | 0.93 |
+| GablonskyOriginal | 5 | 5000 | 5301 | 6.86 | 6.95 | 6.05 | 6.38 | 4.43 | 5.64 | 17.9 | 6.22 | 3.17 | 3.85 | 4.10 | 1.01 | 0.88 |
+| GablonskyOriginal | 10 | 2000 | 2069 | 2.50 | 2.52 | 2.42 | 2.55 | 1.43 | 1.55 | 2.69 | 2.54 | 1.42 | 1.80 | 1.98 | 1.01 | 0.97 |
+| GablonskyOriginal | 10 | 5000 | 5691 | 7.63 | 7.58 | 6.58 | 6.95 | 4.10 | 4.33 | 9.99 | 6.86 | 3.14 | 3.76 | 4.05 | 0.99 | 0.86 |
+
+| algorithm | d | evals | mode | par 1t / C | par 4t / C | par 8t / C | par 16t / C | par 1t / Fast | par 4t / Fast | par 8t / Fast | par 16t / Fast |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| GablonskyLocallyBiased | 5 | 2000 | parallel | 1.01 | 0.84 | 1.22 | 3.78 | 1.08 | 0.90 | 1.30 | 4.03 |
+| GablonskyLocallyBiased | 5 | 2000 | parallel_batch | 0.97 | 0.49 | 0.52 | 0.59 | 1.04 | 0.52 | 0.55 | 0.63 |
+| GablonskyLocallyBiased | 5 | 5000 | parallel | 1.02 | 0.89 | 1.22 | 3.99 | 1.06 | 0.92 | 1.27 | 4.14 |
+| GablonskyLocallyBiased | 5 | 5000 | parallel_batch | 0.99 | 0.50 | 0.57 | 0.55 | 1.03 | 0.52 | 0.59 | 0.57 |
+| GablonskyLocallyBiased | 10 | 2000 | parallel | 0.98 | 0.70 | 0.72 | 1.58 | 1.06 | 0.76 | 0.78 | 1.71 |
+| GablonskyLocallyBiased | 10 | 2000 | parallel_batch | 1.02 | 0.48 | 0.56 | 0.58 | 1.11 | 0.52 | 0.60 | 0.63 |
+| GablonskyLocallyBiased | 10 | 5000 | parallel | 0.90 | 0.62 | 0.73 | 2.06 | 1.05 | 0.71 | 0.84 | 2.39 |
+| GablonskyLocallyBiased | 10 | 5000 | parallel_batch | 0.92 | 0.44 | 0.40 | 0.49 | 1.07 | 0.51 | 0.47 | 0.57 |
+| GablonskyOriginal | 5 | 2000 | parallel | 0.97 | 0.72 | 0.97 | 2.61 | 1.05 | 0.77 | 1.04 | 2.82 |
+| GablonskyOriginal | 5 | 2000 | parallel_batch | 0.94 | 0.60 | 0.66 | 0.79 | 1.02 | 0.65 | 0.71 | 0.85 |
+| GablonskyOriginal | 5 | 5000 | parallel | 0.93 | 0.65 | 0.82 | 2.61 | 1.05 | 0.73 | 0.93 | 2.96 |
+| GablonskyOriginal | 5 | 5000 | parallel_batch | 0.91 | 0.46 | 0.56 | 0.60 | 1.03 | 0.52 | 0.64 | 0.68 |
+| GablonskyOriginal | 10 | 2000 | parallel | 1.02 | 0.57 | 0.62 | 1.08 | 1.05 | 0.59 | 0.64 | 1.11 |
+| GablonskyOriginal | 10 | 2000 | parallel_batch | 1.01 | 0.57 | 0.72 | 0.79 | 1.05 | 0.59 | 0.74 | 0.82 |
+| GablonskyOriginal | 10 | 5000 | parallel | 0.91 | 0.54 | 0.57 | 1.31 | 1.06 | 0.62 | 0.66 | 1.52 |
+| GablonskyOriginal | 10 | 5000 | parallel_batch | 0.90 | 0.41 | 0.49 | 0.53 | 1.04 | 0.48 | 0.57 | 0.62 |
+Geometric means over the 8 rows of each group and mode:
+
+| cost µs | min_parallel_evals | mode | Reference/C | Fast/C | par 1t / C | par 4t / C | par 8t / C | par 16t / C | par 1t / Fast | par 4t / Fast | par 8t / Fast | par 16t / Fast | best threads | rows slower than Fast serial at best |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 4 | parallel | 1.00 | 0.93 | 0.96 | 0.76 | 1.11 | 2.32 | 1.04 | 0.82 | 1.20 | 2.49 | 4 | 2/8 |
+| 1 | 4 | parallel_batch | 1.00 | 0.93 | 0.97 | 0.51 | 0.56 | 0.59 | 1.04 | 0.55 | 0.60 | 0.64 | 4 | 0/8 |
+| 10 | 4 | parallel | 0.99 | 0.98 | 0.99 | 0.53 | 0.57 | 0.88 | 1.00 | 0.54 | 0.58 | 0.89 | 4 | 0/8 |
+| 10 | 4 | parallel_batch | 0.99 | 0.98 | 1.00 | 0.31 | 0.22 | 0.19 | 1.02 | 0.32 | 0.23 | 0.20 | 16 | 0/8 |
+| 50 | 4 | parallel | 0.99 | 0.99 | 0.99 | 0.48 | 0.40 | 0.52 | 1.01 | 0.49 | 0.41 | 0.53 | 8 | 0/8 |
+| 50 | 4 | parallel_batch | 0.99 | 0.99 | 1.00 | 0.31 | 0.21 | 0.15 | 1.02 | 0.32 | 0.21 | 0.16 | 16 | 0/8 |
+| 1 | 1 | parallel | 1.00 | 0.92 | 0.97 | 0.68 | 0.83 | 2.16 | 1.06 | 0.74 | 0.90 | 2.36 | 4 | 0/8 |
+| 1 | 1 | parallel_batch | 1.00 | 0.92 | 0.96 | 0.49 | 0.55 | 0.61 | 1.05 | 0.54 | 0.60 | 0.66 | 4 | 0/8 |
+
+### 5.4 Cost sweep
+
+The same rows at 0.3, 0.5, 2 and 5 µs (9 repetitions; calibration of the CDirect and then the Gablonsky run below), merged with the 1, 10 and 50 µs groups above (15 repetitions); geometric means with the default `min_parallel_evals` = 4.
+
+| target µs | spin iterations | µs/call, 1 thread (d=5) | d=10 | µs/call, 4 threads busy | 8 busy | 16 busy |
+|---|---|---|---|---|---|---|
+| 0.3 | 142 | 0.30 | 0.30 | 0.32 | 0.36 | 0.53 |
+| 0.5 | 242 | 0.50 | 0.52 | 0.65 | 0.64 | 0.88 |
+| 2 | 964 | 1.96 | 1.96 | 2.19 | 2.63 | 3.96 |
+| 5 | 2472 | 5.13 | 5.02 | 5.59 | 7.92 | 8.99 |
+
+| target µs | spin iterations | µs/call, 1 thread (d=5) | d=10 | µs/call, 4 threads busy | 8 busy | 16 busy |
+|---|---|---|---|---|---|---|
+| 0.3 | 139 | 0.30 | 0.30 | 0.32 | 0.37 | 0.52 |
+| 0.5 | 239 | 0.51 | 0.51 | 0.54 | 0.61 | 0.87 |
+| 2 | 905 | 1.91 | 1.94 | 2.56 | 2.43 | 3.28 |
+| 5 | 2234 | 4.82 | 4.84 | 5.35 | 5.93 | 7.89 |
+
+CDirect (`parallel`; `best threads` 1 with every row slower means that parallel mode does not pay at that cost):
+
+| cost µs | par 1t / Fast | par 4t / Fast | par 8t / Fast | par 16t / Fast | best threads | rows slower than Fast serial at best | par 4t / C | par 16t / C |
 |---|---|---|---|---|---|---|---|---|
-| LocallyBiased | 5 | 2000 | 103 | 1.02x | 3.54x | 4.72x | 5.85x | 0.0% |
-| LocallyBiased | 5 | 5000 | 254 | 1.00x | 3.58x | 5.76x | 8.74x | 0.0% |
-| LocallyBiased | 10 | 2000 | 102 | 1.01x | 3.19x | 4.81x | 8.22x | 0.0% |
-| LocallyBiased | 10 | 5000 | 255 | 1.00x | 3.52x | 6.14x | 8.75x | 0.0% |
-| Original | 5 | 2000 | 102 | 0.98x | 3.46x | 6.11x | 9.24x | 1.0% |
-| Original | 5 | 5000 | 255 | 0.99x | 3.59x | 6.59x | 9.27x | 0.7% |
-| Original | 10 | 2000 | 103 | 0.99x | 3.55x | 5.98x | 8.59x | 1.7% |
-| Original | 10 | 5000 | 256 | 0.99x | 3.51x | 6.41x | 9.93x | 1.0% |
-| Randomized | 5 | 2000 | 101 | 0.99x | 3.24x | 5.15x | 6.15x | 0.0% |
-| Randomized | 5 | 5000 | 255 | 0.99x | 3.50x | 4.45x | 5.69x | 0.0% |
-| Randomized | 10 | 2000 | 103 | 1.00x | 3.47x | 4.97x | 5.37x | 0.0% |
-| Randomized | 10 | 5000 | 255 | 1.00x | 3.26x | 4.98x | 6.26x | 0.0% |
+| 0.3 | 1.18 | 1.46 | 1.78 | 3.33 | 1 | 12/12 | 1.05 | 2.39 |
+| 0.5 | 1.12 | 1.01 | 1.24 | 1.99 | 4 | 6/12 | 0.79 | 1.55 |
+| 1 | 1.08 | 0.77 | 0.87 | 1.34 | 4 | 0/12 | 0.63 | 1.11 |
+| 2 | 1.04 | 0.53 | 0.57 | 0.71 | 4 | 0/12 | 0.48 | 0.64 |
+| 5 | 1.02 | 0.40 | 0.38 | 0.41 | 8 | 0/12 | 0.38 | 0.39 |
+| 10 | 1.00 | 0.35 | 0.30 | 0.31 | 8 | 0/12 | 0.35 | 0.30 |
+| 50 | 1.02 | 0.35 | 0.26 | 0.19 | 16 | 0/12 | 0.34 | 0.19 |
 
-### 5.2 Gablonsky (`perf_parallel_speedup`, objective ~50 µs)
+Gablonsky `parallel`:
 
-`parallel` evaluates objective calls in parallel; `parallel_batch` batches them. Speedup is relative to the serial run in the same process. All rows identical to serial.
+| cost µs | par 1t / Fast | par 4t / Fast | par 8t / Fast | par 16t / Fast | best threads | rows slower than Fast serial at best | par 4t / C | par 16t / C |
+|---|---|---|---|---|---|---|---|---|
+| 0.3 | 1.15 | 1.66 | 2.05 | 6.39 | 1 | 8/8 | 1.35 | 5.19 |
+| 0.5 | 1.11 | 1.09 | 1.55 | 4.28 | 4 | 7/8 | 0.95 | 3.71 |
+| 1 | 1.04 | 0.82 | 1.20 | 2.49 | 4 | 2/8 | 0.76 | 2.32 |
+| 2 | 1.03 | 0.75 | 0.99 | 1.77 | 4 | 2/8 | 0.71 | 1.69 |
+| 5 | 1.01 | 0.62 | 0.76 | 1.17 | 4 | 0/8 | 0.61 | 1.14 |
+| 10 | 1.00 | 0.54 | 0.58 | 0.89 | 4 | 0/8 | 0.53 | 0.88 |
+| 50 | 1.01 | 0.49 | 0.41 | 0.53 | 8 | 0/8 | 0.48 | 0.52 |
 
-RAYON_NUM_THREADS=1:
+Gablonsky `parallel_batch`:
 
-| case | serial s | parallel s | parallel_batch s | speedup | batch speedup | identical |
-|---|---|---|---|---|---|---|
-| 5D 2000 evals | 0.105 | 0.108 | 0.105 | 0.97x | 1.00x | yes |
-| 5D 5000 evals | 0.261 | 0.281 | 0.261 | 0.93x | 1.00x | yes |
-| 10D 2000 evals | 0.102 | 0.105 | 0.103 | 0.97x | 0.99x | yes |
-| 10D 5000 evals | 0.255 | 0.267 | 0.257 | 0.95x | 0.99x | yes |
-
-RAYON_NUM_THREADS=4:
-
-| case | serial s | parallel s | parallel_batch s | speedup | batch speedup | identical |
-|---|---|---|---|---|---|---|
-| 5D 2000 evals | 0.104 | 0.043 | 0.028 | 2.44x | 3.67x | yes |
-| 5D 5000 evals | 0.261 | 0.115 | 0.075 | 2.28x | 3.50x | yes |
-| 10D 2000 evals | 0.103 | 0.035 | 0.028 | 2.94x | 3.64x | yes |
-| 10D 5000 evals | 0.256 | 0.091 | 0.073 | 2.81x | 3.50x | yes |
-
-RAYON_NUM_THREADS=8:
-
-| case | serial s | parallel s | parallel_batch s | speedup | batch speedup | identical |
-|---|---|---|---|---|---|---|
-| 5D 2000 evals | 0.104 | 0.047 | 0.019 | 2.21x | 5.54x | yes |
-| 5D 5000 evals | 0.259 | 0.124 | 0.044 | 2.09x | 5.90x | yes |
-| 10D 2000 evals | 0.102 | 0.038 | 0.017 | 2.67x | 5.88x | yes |
-| 10D 5000 evals | 0.258 | 0.108 | 0.046 | 2.39x | 5.64x | yes |
-
-RAYON_NUM_THREADS=16:
-
-| case | serial s | parallel s | parallel_batch s | speedup | batch speedup | identical |
-|---|---|---|---|---|---|---|
-| 5D 2000 evals | 0.104 | 0.058 | 0.014 | 1.79x | 7.61x | yes |
-| 5D 5000 evals | 0.259 | 0.170 | 0.029 | 1.53x | 8.86x | yes |
-| 10D 2000 evals | 0.102 | 0.034 | 0.012 | 3.00x | 8.37x | yes |
-| 10D 5000 evals | 0.255 | 0.102 | 0.027 | 2.49x | 9.43x | yes |
+| cost µs | par 1t / Fast | par 4t / Fast | par 8t / Fast | par 16t / Fast | best threads | rows slower than Fast serial at best | par 4t / C | par 16t / C |
+|---|---|---|---|---|---|---|---|---|
+| 0.3 | 1.13 | 1.21 | 1.38 | 1.87 | 1 | 8/8 | 0.99 | 1.52 |
+| 0.5 | 1.12 | 0.87 | 1.00 | 1.45 | 4 | 1/8 | 0.75 | 1.26 |
+| 1 | 1.04 | 0.55 | 0.60 | 0.64 | 4 | 0/8 | 0.51 | 0.59 |
+| 2 | 1.02 | 0.43 | 0.42 | 0.45 | 8 | 0/8 | 0.41 | 0.43 |
+| 5 | 1.01 | 0.34 | 0.27 | 0.26 | 16 | 0/8 | 0.33 | 0.25 |
+| 10 | 1.02 | 0.32 | 0.23 | 0.20 | 16 | 0/8 | 0.31 | 0.19 |
+| 50 | 1.02 | 0.32 | 0.21 | 0.16 | 16 | 0/8 | 0.31 | 0.15 |
 
 ## 6. Small budgets
 
@@ -334,8 +657,8 @@ Run from the repository root. `CARGO_TARGET_DIR` defaults to `target`; the C dri
 - Tie-heavy (Section 4): `PERF_REPS=3 PERF_BIG=1 PERF_ONLY="const 3D L 300000" cargo test --release --features nlopt-compare --test perf_gablonsky -- --ignored --nocapture perf_tie_heavy`
 - Hidden constraints (Section 4): C column `PERF_REPS=3 PERF_REFERENCE=0 PERF_ONLY="halfspace-NaN 3D L 16000" cargo test --release --features nlopt-compare --test perf_gablonsky -- --ignored --nocapture perf_hidden_constraints`; Fast and Reference `PERF_REPS=9 PERF_ONLY="halfspace-NaN 3D L 16000" cargo test --release --test perf_gablonsky -- --ignored --nocapture perf_hidden_constraints` (no feature; Reference gets 3 repetitions).
 - CDirect long (Section 4): `$CARGO_TARGET_DIR/release/examples/profile_workloads LocallyBiased 2 300000 1 sphere_shift` with `PW_ENGINE=fast` or `PW_ENGINE=reference` (one repetition per process), and `$CARGO_TARGET_DIR/c_reference/cdirect_driver sphere_shift 2 300000 13 3 0` (args: func, dim, maxfeval, which_alg 13 = LocallyBiased, reps, magic_eps).
-- CDirect parallel (Section 5.1): `cargo test --release --test test_engine_equivalence_cdirect -- --ignored --nocapture parallel_speedup_report`
-- Gablonsky parallel (Section 5.2): `RAYON_NUM_THREADS=<1|4|8|16> cargo test --release --test perf_gablonsky -- --ignored --nocapture perf_parallel_speedup`
+- CDirect parallel (Sections 5.2, 5.4): `PERF_REPS=15 cargo test --release --features nlopt-compare --test perf_parallel -- --ignored --nocapture perf_parallel_cdirect` (about 4 minutes; `PERF_ONLY=<label text>` for some rows, `PERF_COSTS=<µs list>` for other cost levels, default `1,10,50`; the 0.3 / 0.5 / 2 / 5 µs sweep is `PERF_REPS=9 PERF_COSTS=0.3,0.5,2,5`, about 30 seconds). Thread counts 1, 4, 8, 16 run in one process, one rayon pool each. Without the feature the C column is dropped.
+- Gablonsky parallel (Sections 5.3, 5.4): the same with `perf_parallel_gablonsky`.
 - Small budgets (Section 6): `cargo test --release --features nlopt-compare --test perf_gablonsky -- --ignored --nocapture perf_small_budget` (about a minute; `PERF_ONLY="L sphere d=2"` for some rows, `PERF_REPS=<n>` for the repetitions per cell). Without the feature the C column is dropped.
 - Report: `./run_performance_report.sh` (or `cargo run --release --example performance_report`) writes `$CARGO_TARGET_DIR/performance_report.md`. It does not overwrite this file.
 - Profiling: see [README, "Building" (the *Profiling* paragraph)](README.md#building) for the `profiling` profile and the `profile_workloads` commands.

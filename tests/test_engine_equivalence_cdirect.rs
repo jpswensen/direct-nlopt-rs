@@ -467,61 +467,6 @@ fn engines_agree_exhaustive() {
     assert_equivalent("fuzz-large", fuzz(30_000, 0x5eed, 20_000.0));
 }
 
-/// Wall-clock speedup of parallel mode with an objective that takes about 50 us, on 1, 4, 8 and
-/// 16 rayon threads (explicit pools; equivalent to `RAYON_NUM_THREADS`). Prints a table (use
-/// `--nocapture`) and, of course, checks that every parallel run equals the serial one.
-#[test]
-#[ignore = "timing measurement (about a minute); run with --ignored --nocapture"]
-fn parallel_speedup_report() {
-    use std::time::{Duration, Instant};
-    fn slow_sphere(x: &[f64]) -> f64 {
-        let t = Instant::now();
-        let v: f64 = x.iter().map(|&v| (v - 0.3) * (v - 0.3)).sum();
-        while t.elapsed() < Duration::from_micros(50) {
-            std::hint::spin_loop();
-        }
-        v
-    }
-    println!("{} logical cpus; objective ~50 us", std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0));
-    println!("{:<14} {:>3} {:>6} | {:>9} | threads: parallel ms (speedup), wasted calls", "algorithm", "d", "evals", "serial ms");
-    for &(alg, name) in &[(DirectAlgorithm::LocallyBiased, "LocallyBiased"), (DirectAlgorithm::Original, "Original"), (DirectAlgorithm::Randomized, "Randomized")] {
-        for &n in &[5usize, 10] {
-            for &evals in &[2000usize, 5000] {
-                let make = |parallel: bool| {
-                    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                    let c2 = Arc::clone(&calls);
-                    let opts = DirectOptions { max_feval: evals, algorithm: alg, parallel, min_parallel_evals: 1, ..Default::default() };
-                    let opt = CDirect::new(
-                        move |x: &[f64]| {
-                            c2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            slow_sphere(x)
-                        },
-                        vec![(-1.0, 1.0); n],
-                        opts,
-                    );
-                    (opt, calls)
-                };
-                let (opt, _) = make(false);
-                let t0 = Instant::now();
-                let serial = opt.minimize().unwrap();
-                let ts = t0.elapsed().as_secs_f64();
-                let mut line = format!("{:<14} {:>3} {:>6} | {:>9.0} |", name, n, evals, ts * 1e3);
-                for &threads in &[1usize, 4, 8, 16] {
-                    let (opt, calls) = make(true);
-                    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
-                    let t0 = Instant::now();
-                    let par = pool.install(|| opt.minimize()).unwrap();
-                    let tp = t0.elapsed().as_secs_f64();
-                    assert_eq!((&par.x, par.fun.to_bits(), par.nfev, par.nit, par.return_code), (&serial.x, serial.fun.to_bits(), serial.nfev, serial.nit, serial.return_code));
-                    let wasted = calls.load(std::sync::atomic::Ordering::Relaxed) - par.nfev;
-                    line += &format!("  {threads}: {:.0} ms ({:.2}x), {:.1}%", tp * 1e3, ts / tp, 100.0 * wasted as f64 / (par.nfev + wasted) as f64);
-                }
-                println!("{line}");
-            }
-        }
-    }
-}
-
 /// Share of objective calls that parallel mode discards, on the benchmark workloads of
 /// `benchmarks/compare_rust_c.sh` (cheap objectives, so this is the pure speculation overhead).
 #[test]

@@ -282,7 +282,7 @@ Function evaluations can be parallelized using [rayon](https://docs.rs/rayon) on
   - `parallel` evaluates the 2·maxi sample points of one rectangle concurrently.
   - `parallel_batch` (needs `parallel`) evaluates the sample points of all rectangles selected in an iteration in one batch, up to the first rectangle that would hit a capacity limit; that rectangle and the rest then go through the serial routine.
   - In both modes the results are applied rectangle by rectangle in the serial order. Every point that is evaluated is one the serial run evaluates: nothing is wasted.
-- **CDirect backend** (`Original`, `LocallyBiased`, `Randomized`, and their `Unscaled` variants): each iteration predicts which rectangles will be divided, evaluates all of their sample points concurrently ahead of time, and then replays the serial algorithm on top of those values — same slope tests with the live minimum, same RNG draws, same stop tests after every evaluation. A value is used only where the serial algorithm would evaluate that very point; anything not predicted is evaluated on the spot. **Predicted values that are never needed are discarded and not counted in `nfev`**, so the objective is called slightly more often than `nfev` says (the measured share is the *wasted calls* column of [`PERFORMANCE.md` §5.1](PERFORMANCE.md#51-cdirect-parallel_speedup_report)). Speculation within an iteration is capped by the remaining `max_feval` budget.
+- **CDirect backend** (`Original`, `LocallyBiased`, `Randomized`, and their `Unscaled` variants): each iteration predicts which rectangles will be divided, evaluates all of their sample points concurrently ahead of time, and then replays the serial algorithm on top of those values — same slope tests with the live minimum, same RNG draws, same stop tests after every evaluation. A value is used only where the serial algorithm would evaluate that very point; anything not predicted is evaluated on the spot. **Predicted values that are never needed are discarded and not counted in `nfev`**, so the objective is called slightly more often than `nfev` says (the measured share is the *wasted calls* column of [`PERFORMANCE.md` §5.2](PERFORMANCE.md#52-cdirect)). Speculation within an iteration is capped by the remaining `max_feval` budget.
 
 A `max_time` that expires while a batch is being evaluated ends the run at a timing-dependent point (the time spent in the batch counts, and later points of the batch may already have been evaluated). Everything else, including the callback, is deterministic. (Likewise, a stop that the objective itself raises through `Direct::force_stop` in the middle of a concurrent batch is timing-dependent; the C FFI is serial and polls its `force_stop` pointer exactly like C.)
 
@@ -316,12 +316,16 @@ assert_eq!(serial.x, batch.x);
 
 ### When to Use Parallel Mode
 
-- **Cheap objectives** (microseconds): keep `parallel: false`; the rayon overhead dominates.
-- **Moderate objectives** (milliseconds): use `parallel: true`. Speedup scales with the number of points available per batch.
-- **Expensive objectives** (seconds): use `parallel: true`, and on the Gablonsky backend also `parallel_batch: true` for maximum throughput; the CDirect backend already works on a whole iteration.
-- **Gablonsky `parallel` alone** has only 2·maxi points (at most 2n) per rectangle to share between threads, so it gains little on low-dimensional problems; `parallel_batch` batches all rectangles of an iteration.
+Measured on 8 cores / 16 threads against NLopt's C DIRECT, which is serial only (objective cost per call; ratios are times relative to C's or to serial, below 1 is faster; geometric means over d = 5 and 10, 2000 and 5000 evaluations, default `min_parallel_evals`; [`PERFORMANCE.md` §5](PERFORMANCE.md#5-parallel-scaling) has the tables):
 
-Control the rayon thread count with the `RAYON_NUM_THREADS` environment variable. Measured speedups for a 50 µs objective on 1 to 16 threads, for both backends and for Gablonsky `parallel` versus `parallel_batch`, are in [`PERFORMANCE.md` §5](PERFORMANCE.md#5-parallel-scaling).
+- **Below about 0.5 µs per call: keep `parallel: false`.** At 0.3 µs every parallel configuration is slower than serial (1.2x to 6.4x on 4 to 16 threads).
+- **About 1 µs: use a small pool.** On 4 threads CDirect takes 0.63 of C's time and Gablonsky `parallel_batch` 0.51; on 16 threads CDirect is already slower than C (1.11), so do not take the default pool size blindly (`RAYON_NUM_THREADS=4`, or `pool.install` on a 4-thread pool). From about 0.5 µs `parallel_batch` is faster than serial on 4 threads (0.87 of serial, 0.55 at 1 µs), CDirect from about 1 µs (0.77 of serial).
+- **2 µs and up: more threads pay.** 16 threads beat serial from about 2 µs for CDirect (0.71 of serial) and from 1 µs for `parallel_batch` (0.64). At 10 µs the time is 0.30 of C's for CDirect and 0.19 for `parallel_batch`; at 50 µs 0.19 and 0.15 (5.3x and 6.7x faster than C). For CDirect 4, 8 and 16 threads are about equally good up to 10 µs; 16 are clearly best only at 50 µs. A 16-thread pool on 8 cores (SMT) runs each call about 1.75x slower, so it delivers about 9x one thread at best.
+- **Gablonsky `parallel` alone** shares only the 2·maxi points of one rectangle. On 4 threads every d = 10 row beats serial from 1 µs, the d = 5 `GablonskyLocallyBiased` rows only from 5 µs; it stops scaling past 4-8 threads (16 threads: slower than C below 10 µs, 0.52 of C at 50 µs, against 0.40 on 8 threads). `parallel_batch` was faster than `parallel` on 4 or more threads in every group measured, so use it on the Gablonsky backend.
+- **`min_parallel_evals`**: the default of 4 is a reasonable setting. At 1 µs a value of 1 was no better for CDirect or `parallel_batch` and better for Gablonsky `parallel` (4 threads 0.74 of serial instead of 0.82, 8 threads 0.90 instead of 1.20).
+- **The result does not change**: parallel runs return the serial `x`, `fun` and `nfev` (CDirect discards 0.0-0.2% of its objective calls, not counted in `nfev`). Parallel mode costs at most 8% over serial from 1 µs up when only one thread is available.
+
+Control the rayon thread count with the `RAYON_NUM_THREADS` environment variable or by running the optimizer inside a `rayon::ThreadPool::install`.
 
 ## Termination Criteria
 
@@ -470,7 +474,7 @@ benchmarks/compare_rust_c.sh --full
 benchmarks/check_native_parity.sh
 ```
 
-A bare `-- --ignored` over *all* test targets also runs `regenerate_*_golden_files` (it **rewrites** `tests/golden/*.json` from the C code) and the timing tables (`perf_*`, `parallel_speedup_report`, `parallel_wasted_rate_on_timing_workloads`). Skip them with `-- --ignored --skip regenerate_ --skip perf_ --skip parallel_speedup_report --skip parallel_wasted_rate`. In `test_differential_cdirect`, `known_hang_probes_ratchet` runs child processes under a watchdog (`DIFF_HANG_TIMEOUT`, default 20 s).
+A bare `-- --ignored` over *all* test targets also runs `regenerate_*_golden_files` (it **rewrites** `tests/golden/*.json` from the C code) and the timing tables (`perf_*`, `parallel_wasted_rate_on_timing_workloads`). Skip them with `-- --ignored --skip regenerate_ --skip perf_ --skip parallel_wasted_rate`. In `test_differential_cdirect`, `known_hang_probes_ratchet` runs child processes under a watchdog (`DIFF_HANG_TIMEOUT`, default 20 s).
 
 `benchmarks/compare_rust_c.sh [--full] [--no-gate] [--engine reference|fast|both]` builds the C reference drivers (`benchmarks/c_reference/build.sh`), runs them and `examples/profile_workloads` interleaved, and prints one row per configuration with a bitwise-parity verdict and the timing ratio; it exits 1 on any parity mismatch. Unless `--no-gate` is given it first waits for a quiet machine (no running cargo/rustc).
 
